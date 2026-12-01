@@ -238,9 +238,12 @@ def create_app(
         outcome (response id, the HTTP status of an error answer, whether it was sent) or none
         yet. For a caller that accounts for the model calls its reviews make."""
         authorize_session(principal, session_id)
+        # The state is read BEFORE the calls: every call made before the session reached this
+        # state is in the list, so a caller seeing a state that makes no more calls has them all.
         record = repository.get_session(session_id)
         if record is None:
             raise HTTPException(status_code=404, detail="review session not found")
+        calls = repository.list_provider_calls(session_id)
         return {
             "review_session_id": session_id,
             "state": record.current_state,
@@ -262,7 +265,7 @@ def create_app(
                     "request_sent": call.request_sent,
                     "error_type": call.error_type,
                 }
-                for call in repository.list_provider_calls(session_id)
+                for call in calls
             ],
         }
 
