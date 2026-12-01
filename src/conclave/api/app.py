@@ -229,6 +229,43 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"review_session_id": session_id, "state": state.value}
 
+    @app.get("/reviews/{session_id}/provider-calls")
+    def get_provider_calls(
+        session_id: str,
+        principal: Annotated[CallerPrincipal, Depends(read_dependency)],
+    ) -> dict[str, Any]:
+        """Every provider attempt this review made, journaled before it could leave: its
+        outcome (response id, the HTTP status of an error answer, whether it was sent) or none
+        yet. For a caller that accounts for the model calls its reviews make."""
+        authorize_session(principal, session_id)
+        record = repository.get_session(session_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="review session not found")
+        return {
+            "review_session_id": session_id,
+            "state": record.current_state,
+            "calls": [
+                {
+                    "slot": call.slot,
+                    "stage": call.stage,
+                    "round": call.round,
+                    "attempt_number": call.attempt_number,
+                    "provider": call.provider,
+                    "model": call.model,
+                    "started_at": call.started_at.isoformat(),
+                    "completed_at": (
+                        call.completed_at.isoformat() if call.completed_at else None
+                    ),
+                    "status": call.status,
+                    "provider_response_id": call.provider_response_id,
+                    "http_status": call.http_status,
+                    "request_sent": call.request_sent,
+                    "error_type": call.error_type,
+                }
+                for call in repository.list_provider_calls(session_id)
+            ],
+        }
+
     @app.get("/reviews/{session_id}/result")
     def get_review_result(
         session_id: str,

@@ -203,6 +203,7 @@ def test_postgres_runs_and_verifies_every_fixture_decision_path() -> None:
                 {"plan_id": plan_id},
             )
             for table_name in (
+                "provider_calls",
                 "review_results",
                 "reviewer_invocations",
                 "request_snapshots",

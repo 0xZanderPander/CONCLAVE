@@ -329,6 +329,7 @@ def test_postgres_feedback_is_private_atomic_and_idempotent() -> None:
                     {"session_id": session_id},
                 )
                 for table_name in (
+                    "provider_calls",
                     "reviewer_evaluation_candidates",
                     "review_feedback_records",
                     "review_results",

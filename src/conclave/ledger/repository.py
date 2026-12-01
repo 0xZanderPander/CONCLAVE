@@ -31,6 +31,7 @@ from conclave.ledger.models import (
     EventDeliveryRecord,
     EventStreamRecord,
     EventSubscriptionRecord,
+    ProviderCallRecord,
     RequestSnapshotRecord,
     ReviewerEvaluationCandidateRecord,
     ReviewerInvocationRecord,
@@ -1007,6 +1008,93 @@ class LedgerRepository:
             )
             db.flush()
             return record
+
+    def start_provider_call(
+        self,
+        *,
+        session_id: str,
+        slot: str,
+        stage: str,
+        round_number: int,
+        attempt_number: int,
+        provider: str,
+        model: str,
+        started_at: datetime,
+    ) -> str:
+        """Record a provider attempt before it can leave. Idempotent for the same attempt."""
+        call_id = deterministic_id(
+            "pcall", session_id, slot, stage, round_number, attempt_number
+        )
+        with self._sessions.begin() as db:
+            if db.get(ProviderCallRecord, call_id) is None:
+                db.add(
+                    ProviderCallRecord(
+                        call_id=call_id,
+                        session_id=session_id,
+                        slot=slot,
+                        stage=stage,
+                        round=round_number,
+                        attempt_number=attempt_number,
+                        provider=provider,
+                        model=model,
+                        started_at=normalize_instant(started_at),
+                    )
+                )
+        return call_id
+
+    def finish_provider_call(
+        self,
+        *,
+        session_id: str,
+        slot: str,
+        stage: str,
+        round_number: int,
+        attempt: ProviderAttempt,
+    ) -> None:
+        """Complete a started provider attempt with its outcome. Set once; a repeat with the
+        same outcome is a no-op, a different one is refused."""
+        call_id = deterministic_id(
+            "pcall", session_id, slot, stage, round_number, attempt.attempt_number
+        )
+        outcome = {
+            "completed_at": normalize_instant(attempt.completed_at),
+            "status": attempt.status,
+            "provider_response_id": attempt.provider_response_id,
+            "http_status": attempt.http_status,
+            "request_sent": attempt.request_sent,
+            "error_type": attempt.error_type,
+        }
+        with self._sessions.begin() as db:
+            record = db.scalar(
+                select(ProviderCallRecord)
+                .where(ProviderCallRecord.call_id == call_id)
+                .with_for_update()
+            )
+            if record is None:
+                raise LookupError(f"provider call {call_id!r} was not started")
+            if record.completed_at is not None:
+                current = {key: getattr(record, key) for key in outcome}
+                current["completed_at"] = normalize_instant(record.completed_at)
+                if current != outcome:
+                    raise LedgerConflictError(
+                        f"provider call {call_id!r} already has a different outcome"
+                    )
+                return
+            for key, value in outcome.items():
+                setattr(record, key, value)
+
+    def list_provider_calls(self, session_id: str) -> list[ProviderCallRecord]:
+        with self._sessions() as db:
+            return list(
+                db.scalars(
+                    select(ProviderCallRecord)
+                    .where(ProviderCallRecord.session_id == session_id)
+                    .order_by(
+                        ProviderCallRecord.started_at,
+                        ProviderCallRecord.call_id,
+                    )
+                )
+            )
 
     def record_provider_attempts(
         self,

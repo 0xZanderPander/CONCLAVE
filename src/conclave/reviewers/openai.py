@@ -88,7 +88,7 @@ class OpenAIResponsesProvider:
             contract = provider_contract_for(call)
             validate_provider_context(call)
         except (LookupError, ValueError) as exc:
-            raise PermanentReviewerProviderError(str(exc)) from exc
+            raise PermanentReviewerProviderError(str(exc), request_sent=False) from exc
         instructions = contract.instructions
         context = {
             "session_id": call.session_id,
@@ -120,7 +120,8 @@ class OpenAIResponsesProvider:
         policy = call.provider_policy
         if total_input_characters > policy.max_input_characters:
             raise ReviewerBudgetExceededError(
-                "the reviewer request exceeds its approved input-size ceiling"
+                "the reviewer request exceeds its approved input-size ceiling",
+                request_sent=False,
             )
         conservative_cost_ceiling = (
             total_input_characters * policy.input_cost_per_million_usd
@@ -128,7 +129,8 @@ class OpenAIResponsesProvider:
         ) / 1_000_000
         if conservative_cost_ceiling > policy.max_cost_usd:
             raise ReviewerBudgetExceededError(
-                "the reviewer request exceeds its approved preflight cost ceiling"
+                "the reviewer request exceeds its approved preflight cost ceiling",
+                request_sent=False,
             )
 
         payload = {
@@ -179,6 +181,8 @@ class OpenAIResponsesProvider:
             raise error_type(
                 f"the provider returned HTTP {response.status_code}",
                 provider_request_id=provider_request_id,
+                http_status=response.status_code,
+                request_sent=True,
             )
         try:
             document = response.json()

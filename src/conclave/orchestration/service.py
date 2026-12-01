@@ -62,6 +62,12 @@ class ReviewOrchestrator:
         self._repository = repository
         self._runtime = runtime
         self._packs = packs or default_pack_registry()
+        # Every provider attempt is journaled before it can leave (see call_journal).
+        attach = getattr(runtime, "attach_call_journal", None)
+        if callable(attach):
+            from conclave.orchestration.call_journal import LedgerProviderCallJournal
+
+            attach(LedgerProviderCallJournal(repository))
 
     def run(
         self,

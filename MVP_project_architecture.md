@@ -656,6 +656,14 @@ Implemented local fixture endpoints:
 - `GET /evaluations/metrics` — retrieve operator-scoped aggregate directional
   indicators and latency/cost by route
 - `GET /reviews/{review_session_id}/audit` — verify the decision ledger
+- `GET /reviews/{review_session_id}/provider-calls` — the review's provider
+  call journal: one row per provider attempt, written before the request can
+  leave and completed with its outcome (status, provider response id, HTTP
+  status of an error answer, and whether the request was sent: `true`,
+  `false` when refused before leaving, `null` when unknown, e.g. a timeout).
+  A started row with no outcome is a call whose process died mid-request.
+  Lets an authorized caller account for every model call its reviews made;
+  Conclave pushes nothing and holds no caller credential
 - `GET /review-sessions/{review_session_id}/events` — read typed events after a
   stream-sequence cursor
 - `POST /scheduler/tick` — expand fixture schedules
