@@ -47,7 +47,9 @@ __all__ = [
     "PermanentReviewerProviderError",
     "ProviderAttempt",
     "ProviderAttemptGuard",
+    "ProviderAttemptLimitError",
     "ProviderCallJournal",
+    "ProviderCallsClosedError",
     "ProviderCallResult",
     "ProviderRegistryRuntime",
     "ProviderUsage",
@@ -208,11 +210,26 @@ class ProviderCallJournal(Protocol):
     (``started`` -- an error stops the attempt before any network access) and completed with its
     outcome (``finished`` -- best effort; an attempt with no outcome stays visible as started).
     Lets an authorized caller account for every call its review made, including one whose
-    process died mid-request."""
+    process died mid-request.
 
-    def started(self, call: ReviewCall) -> None: ...
+    ``started`` allocates the attempt's number durably -- the next one after every attempt ever
+    journaled for this reviewer call, so a resumed or concurrent runner never reuses one -- and
+    returns it. It refuses (``ProviderAttemptLimitError``) when that number would pass
+    ``max_attempt_number``, and (``ProviderCallsClosedError``) once the review session can make no
+    more provider calls: nothing is journaled and nothing is sent."""
+
+    def started(self, call: ReviewCall, *, max_attempt_number: int) -> int: ...
 
     def finished(self, call: ReviewCall, attempt: ProviderAttempt) -> None: ...
+
+
+class ProviderCallsClosedError(RuntimeError):
+    """The review session is in a state that makes no more provider calls: none is started."""
+
+
+class ProviderAttemptLimitError(RuntimeError):
+    """Every provider attempt this reviewer call may make was already journaled (across
+    restarts): none more is started."""
 
 
 class UnknownReviewerProviderError(LookupError):
@@ -319,13 +336,29 @@ class ProviderRegistryRuntime:
         pack = self._pack_registry().for_call(call)
         maximum_attempts = min(self._max_attempts, call.provider_policy.max_attempts)
         attempts: list[ProviderAttempt] = []
-        first_attempt = call.attempt_number
-        for attempt in range(first_attempt, first_attempt + maximum_attempts):
+        attempt = call.attempt_number
+        # The attempts this run may make: the call's limit counted from the attempt the caller
+        # starts at (an operator recovery starts later). Held durably by the journal, so a crash
+        # inside an attempt uses it up rather than granting it again.
+        last_attempt = call.attempt_number + maximum_attempts - 1
+        attempts_used = 0
+        while True:
             attempt_call = call.model_copy(update={"attempt_number": attempt})
             if self._attempt_guard is not None:
                 self._attempt_guard.before_provider_attempt(attempt_call)
             if self._journal is not None:
-                self._journal.started(attempt_call)  # before any network access
+                # Before any network access. The journal numbers the attempt durably (a crashed
+                # or concurrent runner's attempts are never reused) and refuses one past
+                # ``last_attempt``.
+                try:
+                    attempt = self._journal.started(attempt_call, max_attempt_number=last_attempt)
+                except ProviderAttemptLimitError as exc:
+                    raise ReviewerProviderExhaustedError(
+                        f"reviewer provider {call.provider!r} has no provider attempts left",
+                        tuple(attempts),
+                    ) from exc
+                attempt_call = call.model_copy(update={"attempt_number": attempt})
+            attempts_used += 1
             started_at = datetime.now(UTC)
             started_clock = monotonic()
             result: ProviderCallResult | None = None
@@ -408,7 +441,7 @@ class ProviderRegistryRuntime:
                     error_type=exc.error_type,
                     error_message=str(exc)[:1000],
                     http_status=exc.http_status,
-                    request_sent=exc.request_sent,
+                    request_sent=_request_sent(exc),
                 )
                 if self._attempt_guard is not None:
                     self._attempt_guard.after_provider_attempt(
@@ -417,8 +450,7 @@ class ProviderRegistryRuntime:
                     )
                 self._journal_finished(attempt_call, failed_attempt)
                 attempts.append(failed_attempt)
-                attempts_used = attempt - first_attempt + 1
-                if not exc.retryable or attempts_used == maximum_attempts:
+                if not exc.retryable or attempts_used >= maximum_attempts:
                     raise ReviewerProviderExhaustedError(
                         f"reviewer provider {call.provider!r} failed "
                         f"after {attempts_used} "
@@ -460,7 +492,18 @@ class ProviderRegistryRuntime:
                     f"reviewer provider {call.provider!r} returned invalid output",
                     tuple(attempts),
                 ) from exc
-        raise AssertionError("provider retry loop exited unexpectedly")
+            attempt += 1
+
+
+def _request_sent(exc: ReviewerProviderError) -> bool | None:
+    """What an adapter error says about the network. Adapters set it on every branch; an answer
+    from the provider (an HTTP status, a request or response id) proves the request was sent
+    even where an adapter left it unset. None only when genuinely unknown."""
+    if exc.request_sent is not None:
+        return exc.request_sent
+    if exc.http_status is not None or exc.provider_request_id or exc.provider_response_id:
+        return True
+    return None
 
 
 class FakeReviewerRuntime:

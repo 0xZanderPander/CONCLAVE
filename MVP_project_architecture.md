@@ -662,8 +662,14 @@ Implemented local fixture endpoints:
   status of an error answer, and whether the request was sent: `true`,
   `false` when refused before leaving, `null` when unknown, e.g. a timeout).
   A started row with no outcome is a call whose process died mid-request.
-  Lets an authorized caller account for every model call its reviews made;
-  Conclave pushes nothing and holds no caller credential
+  Attempt numbers are allocated by the journal, never reused (a resumed or
+  concurrent runner gets the next one) and capped across restarts. No attempt
+  starts once the session is in a state that makes no more provider calls
+  (checked under the session row lock every state change takes), so when the
+  response's `calls_closed` is true the list is every call the review will
+  ever make. Lets an authorized caller account for every model call its
+  reviews made; Conclave pushes nothing and holds no caller credential.
+  The migration refuses to downgrade while the journal holds any row
 - `GET /review-sessions/{review_session_id}/events` — read typed events after a
   stream-sequence cursor
 - `POST /scheduler/tick` — expand fixture schedules

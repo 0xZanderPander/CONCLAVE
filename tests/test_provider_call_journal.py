@@ -11,16 +11,23 @@ from httpx import ASGITransport, AsyncClient
 
 from conclave.api.app import create_app
 from conclave.config import Settings
-from conclave.domain.enums import ReviewerSlot, ReviewerType, ReviewStage
+from conclave.domain.enums import ReviewerSlot, ReviewerType, ReviewStage, ReviewState
 from conclave.fixtures import load_request_fixture
 from conclave.ledger.repository import LedgerConflictError
+from conclave.orchestration.call_journal import LedgerProviderCallJournal
 from conclave.orchestration.service import ReviewOrchestrator
+from conclave.orchestration.state_machine import provider_calls_closed
 from conclave.plans.models import ProviderPolicy
+from conclave.reviewers.anthropic import AnthropicMessagesProvider
 from conclave.reviewers.development import DevelopmentReviewerProvider
+from conclave.reviewers.gemini import GeminiInteractionsProvider
 from conclave.reviewers.openai import OpenAIResponsesProvider
 from conclave.reviewers.prompts import REVIEWER_A_PROMPT_VERSION, REVIEWER_A_ROLE_VERSION
 from conclave.reviewers.runtime import (
+    PermanentReviewerProviderError,
     ProviderAttempt,
+    ProviderAttemptLimitError,
+    ProviderCallsClosedError,
     ProviderRegistryRuntime,
     ReviewCall,
     ReviewerProviderExhaustedError,
@@ -34,7 +41,9 @@ def anyio_backend() -> str:
     return "asyncio"
 
 
-def _call(provider: str = "openai", model: str = "gpt-test", **policy) -> ReviewCall:
+def _call(
+    provider: str = "openai", model: str = "gpt-test", session_id: str = "rs_journal", **policy
+) -> ReviewCall:
     defaults = {
         "max_attempts": 2,
         "max_output_tokens": 100,
@@ -45,7 +54,7 @@ def _call(provider: str = "openai", model: str = "gpt-test", **policy) -> Review
     }
     defaults.update(policy)
     return ReviewCall(
-        session_id="rs_journal",
+        session_id=session_id,
         snapshot_hash="sha256:test",
         slot=ReviewerSlot.A,
         stage=ReviewStage.INDEPENDENT,
@@ -70,10 +79,11 @@ class Journal:
         self.events: list[tuple] = []
         self.fail_start, self.fail_finish = fail_start, fail_finish
 
-    def started(self, call: ReviewCall) -> None:
+    def started(self, call: ReviewCall, *, max_attempt_number: int) -> int:
         self.events.append(("started", call.attempt_number))
         if self.fail_start:
             raise RuntimeError("ledger down")
+        return call.attempt_number
 
     def finished(self, call: ReviewCall, attempt: ProviderAttempt) -> None:
         self.events.append(
@@ -92,10 +102,11 @@ class Journal:
 
 class Recording:
     def __init__(self, inner) -> None:
-        self.inner, self.invocations = inner, 0
+        self.inner, self.invocations, self.numbers = inner, 0, []
 
     def invoke(self, call: ReviewCall):
         self.invocations += 1
+        self.numbers.append(call.attempt_number)
         return self.inner.invoke(call)
 
 
@@ -211,11 +222,13 @@ async def test_a_reviews_calls_are_readable_by_its_caller():
             session_id = created.json()["review_session_id"]
             empty = await client.get(f"/reviews/{session_id}/provider-calls")
             assert empty.status_code == 200 and empty.json()["calls"] == []
+            assert empty.json()["calls_closed"] is False
             await client.post(f"/reviews/{session_id}/run-auto")
             listed = await client.get(f"/reviews/{session_id}/provider-calls")
             missing = await client.get("/reviews/rs_nope/provider-calls")
         body = listed.json()
         assert listed.status_code == 200 and body["state"] == "result_returned"
+        assert body["calls_closed"] is True
         assert len(body["calls"]) >= 1
         call = body["calls"][0]
         assert (call["slot"], call["stage"], call["round"], call["attempt_number"]) == (
@@ -262,15 +275,8 @@ def test_an_outcome_is_set_once():
     kwargs = {"session_id": session_id, "slot": "A", "stage": "independent", "round_number": 1}
     with pytest.raises(LookupError):
         repository.finish_provider_call(**kwargs, attempt=_attempt(1, "succeeded", when))
-    first = repository.start_provider_call(
-        **kwargs, attempt_number=1, provider="openai", model="m", started_at=when
-    )
-    assert (
-        repository.start_provider_call(
-            **kwargs, attempt_number=1, provider="openai", model="m", started_at=when
-        )
-        == first
-    )
+    start = {"provider": "openai", "model": "m", "started_at": when, "max_attempt_number": 3}
+    assert repository.start_provider_call(**kwargs, attempt_number=1, **start) == 1
     [started] = repository.list_provider_calls(session_id)
     assert started.completed_at is None and started.status is None
     repository.finish_provider_call(**kwargs, attempt=_attempt(1, "succeeded", when))
@@ -330,3 +336,168 @@ async def test_only_the_reviews_own_caller_reads_its_calls():
             assert (await client.get(path, headers=owner)).status_code == 200
     finally:
         engine.dispose()
+
+
+# ------------------------------------------------------------------ the spend fence
+
+
+def _ledger_app():
+    engine = create_test_engine()
+    app = create_app(
+        settings=Settings(database_url="sqlite+pysqlite://"),
+        engine=engine,
+        seed_design_fixtures=True,
+    )
+    session_id = app.state.intake.accept(load_request_fixture()).session_id
+    return engine, app.state.repository, session_id
+
+
+def _ledger_runtime(repository, provider, max_attempts: int = 3) -> ProviderRegistryRuntime:
+    runtime = ProviderRegistryRuntime({"openai": provider}, max_attempts=max_attempts)
+    runtime.attach_call_journal(LedgerProviderCallJournal(repository))
+    return runtime
+
+
+def _rows(repository, session_id) -> list[tuple]:
+    return [
+        (row.attempt_number, row.status, row.request_sent)
+        for row in sorted(
+            repository.list_provider_calls(session_id), key=lambda row: row.attempt_number
+        )
+    ]
+
+
+def test_a_resumed_call_never_reuses_a_journaled_attempt():
+    """A process died inside attempt 1 (started, no outcome; the invocation still pending).
+    The resumed runner asks for attempt 1 again: it is journaled and sent as attempt 2, and the
+    first row -- a call that may have been billed -- stays."""
+    engine, repository, session_id = _ledger_app()
+    kwargs = {"session_id": session_id, "slot": "A", "stage": "independent", "round_number": 1}
+    repository.start_provider_call(
+        **kwargs,
+        attempt_number=1,
+        max_attempt_number=3,
+        provider="openai",
+        model="gpt-test",
+        started_at=datetime.now(UTC),
+    )
+    provider = Recording(DevelopmentReviewerProvider())
+    execution = _ledger_runtime(repository, provider).review(
+        _call(session_id=session_id, max_attempts=3)
+    )
+    assert provider.numbers == [2]  # the provider sees the journaled number too
+    assert provider.invocations == 1
+    assert [a.attempt_number for a in execution.attempts] == [2]
+    assert _rows(repository, session_id) == [(1, None, None), (2, "succeeded", True)]
+    engine.dispose()
+
+
+def test_the_attempt_limit_holds_across_restarts():
+    engine, repository, session_id = _ledger_app()
+    kwargs = {"session_id": session_id, "slot": "A", "stage": "independent", "round_number": 1}
+    for number in (1, 2):
+        repository.start_provider_call(
+            **kwargs,
+            attempt_number=number,
+            max_attempt_number=2,
+            provider="openai",
+            model="gpt-test",
+            started_at=datetime.now(UTC),
+        )
+    provider = Recording(DevelopmentReviewerProvider())
+    with pytest.raises(ReviewerProviderExhaustedError, match="no provider attempts left"):
+        _ledger_runtime(repository, provider).review(_call(session_id=session_id))
+    with pytest.raises(ProviderAttemptLimitError):
+        repository.start_provider_call(
+            **kwargs,
+            attempt_number=1,
+            max_attempt_number=2,
+            provider="openai",
+            model="gpt-test",
+            started_at=datetime.now(UTC),
+        )
+    assert provider.invocations == 0 and len(_rows(repository, session_id)) == 2
+    engine.dispose()
+
+
+def test_no_call_starts_once_the_review_makes_no_more():
+    """A runner still retrying after another runner closed the review: the retry is refused
+    before the network and nothing is journaled, so the closed journal stays complete."""
+    engine, repository, session_id = _ledger_app()
+    repository.transition_session(session_id, ReviewState.CANCELLED)
+    provider = Recording(DevelopmentReviewerProvider())
+    with pytest.raises(ProviderCallsClosedError):
+        _ledger_runtime(repository, provider).review(_call(session_id=session_id))
+    assert provider.invocations == 0 and _rows(repository, session_id) == []
+    engine.dispose()
+
+
+def test_the_states_that_make_no_more_calls():
+    closed = {state for state in ReviewState if provider_calls_closed(state)}
+    assert closed == {
+        ReviewState.AUTO_RESOLVED,
+        ReviewState.CALLER_DECISION_REQUIRED,
+        ReviewState.RESULT_RETURNED,
+        ReviewState.FEEDBACK_PENDING,
+        ReviewState.EVALUATED,
+        ReviewState.INVALID_REQUEST,
+        ReviewState.STALE_OR_INELIGIBLE_EVIDENCE,
+        ReviewState.REVIEWER_A_FAILED,
+        ReviewState.REVIEWER_B_FAILED,
+        ReviewState.REVIEWER_C_FAILED,
+        ReviewState.AWAITING_EVIDENCE,
+        ReviewState.RESULT_DELIVERY_FAILED,
+        ReviewState.CANCELLED,
+    }
+    assert not provider_calls_closed(ReviewState.CROSS_REVIEW_FAILED)  # recoverable
+
+
+# ------------------------------------------------------------------ send certainty
+
+
+def _adapter(kind: str, handler):
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    if kind == "anthropic":
+        return AnthropicMessagesProvider(api_key="k", base_url="https://a.test/v1", client=client)
+    if kind == "google":
+        return GeminiInteractionsProvider(api_key="k", base_url="https://g.test/v1", client=client)
+    return OpenAIResponsesProvider(api_key="k", base_url="https://o.test/v1", client=client)
+
+
+@pytest.mark.parametrize("kind", ["anthropic", "google", "openai"])
+def test_every_adapter_says_whether_a_request_left(kind):
+    sent = []
+    journal = Journal()
+    refuses = _adapter(kind, lambda r: sent.append(r) or httpx.Response(500))
+    with pytest.raises(ReviewerProviderExhaustedError):
+        _runtime(refuses, journal, kind).review(
+            _call(provider=kind, max_input_characters=10, max_attempts=1)
+        )
+    assert sent == [] and journal.events[1][2:5] == ("budget_exceeded", None, False)
+    journal = Journal()
+    with pytest.raises(ReviewerProviderExhaustedError):
+        _runtime(_adapter(kind, lambda r: httpx.Response(403, json={})), journal, kind).review(
+            _call(provider=kind, max_attempts=1)
+        )
+    assert journal.events[1][2:5] == ("permanent_failure", 403, True)
+
+
+def test_an_unfinished_response_with_a_generation_was_sent():
+    def incomplete(request):
+        return httpx.Response(200, json={"id": "gen_paid", "status": "incomplete"})
+
+    journal = Journal()
+    with pytest.raises(ReviewerProviderExhaustedError):
+        _runtime(_openai(incomplete), journal).review(_call(max_attempts=1))
+    assert journal.events[1][2:6] == ("permanent_failure", None, True, "gen_paid")
+
+
+def test_an_answer_proves_the_request_left_even_if_an_adapter_forgets_to_say():
+    class Forgetful:
+        def invoke(self, call):
+            raise PermanentReviewerProviderError("bad", provider_response_id="gen_9")
+
+    journal = Journal()
+    with pytest.raises(ReviewerProviderExhaustedError):
+        _runtime(Forgetful(), journal).review(_call(max_attempts=1))
+    assert journal.events[1][4:6] == (True, "gen_9")

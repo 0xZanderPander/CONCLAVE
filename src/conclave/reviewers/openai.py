@@ -54,11 +54,15 @@ def _output_text(document: dict[str, Any]) -> str:
             if not isinstance(content, dict):
                 continue
             if content.get("type") == "refusal":
-                raise PermanentReviewerProviderError("the provider refused the review request")
+                raise PermanentReviewerProviderError(
+                    "the provider refused the review request", request_sent=True
+                )
             if content.get("type") == "output_text" and isinstance(content.get("text"), str):
                 chunks.append(content["text"])
     if not chunks:
-        raise PermanentReviewerProviderError("the provider returned no structured output")
+        raise PermanentReviewerProviderError(
+            "the provider returned no structured output", request_sent=True
+        )
     return "".join(chunks)
 
 
@@ -190,11 +194,13 @@ class OpenAIResponsesProvider:
             raise PermanentReviewerProviderError(
                 "the provider returned an unreadable response",
                 provider_request_id=provider_request_id,
+                request_sent=True,
             ) from exc
         if not isinstance(document, dict):
             raise PermanentReviewerProviderError(
                 "the provider returned an invalid response envelope",
                 provider_request_id=provider_request_id,
+                request_sent=True,
             )
         response_id = document.get("id")
         status = document.get("status")
@@ -203,6 +209,7 @@ class OpenAIResponsesProvider:
                 f"the provider response ended with status {status!r}",
                 provider_request_id=provider_request_id,
                 provider_response_id=response_id if isinstance(response_id, str) else None,
+                request_sent=True,
             )
         try:
             output = json.loads(_output_text(document))
@@ -211,6 +218,7 @@ class OpenAIResponsesProvider:
                 "the provider output was not valid JSON",
                 provider_request_id=provider_request_id,
                 provider_response_id=response_id if isinstance(response_id, str) else None,
+                request_sent=True,
             ) from exc
 
         usage_document = document.get("usage")

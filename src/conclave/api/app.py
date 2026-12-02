@@ -28,6 +28,7 @@ from conclave.ledger.repository import (
     create_schema,
 )
 from conclave.orchestration.service import FixturePath, ReviewOrchestrator
+from conclave.orchestration.state_machine import provider_calls_closed
 from conclave.reviewers.factory import build_reviewer_runtime
 from conclave.reviewers.runtime import ReviewerRuntime
 from conclave.scheduling.service import SchedulerService
@@ -238,8 +239,9 @@ def create_app(
         outcome (response id, the HTTP status of an error answer, whether it was sent) or none
         yet. For a caller that accounts for the model calls its reviews make."""
         authorize_session(principal, session_id)
-        # The state is read BEFORE the calls: every call made before the session reached this
-        # state is in the list, so a caller seeing a state that makes no more calls has them all.
+        # The state is read BEFORE the calls. A call is journaled only while the session can
+        # make calls, under the same row lock as every state change: so when ``calls_closed`` is
+        # true, the list holds every call this review will ever make (outcomes may still land).
         record = repository.get_session(session_id)
         if record is None:
             raise HTTPException(status_code=404, detail="review session not found")
@@ -247,6 +249,7 @@ def create_app(
         return {
             "review_session_id": session_id,
             "state": record.current_state,
+            "calls_closed": provider_calls_closed(record.current_state),
             "calls": [
                 {
                     "slot": call.slot,

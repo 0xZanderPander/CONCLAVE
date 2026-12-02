@@ -48,11 +48,16 @@ from conclave.ledger.models import (
     TaskPackRevisionRecord,
 )
 from conclave.orchestration.state_machine import (
+    provider_calls_closed,
     validate_recovery_transition,
     validate_transition,
 )
 from conclave.plans.models import ReviewPlanRevision
-from conclave.reviewers.runtime import ProviderAttempt
+from conclave.reviewers.runtime import (
+    ProviderAttempt,
+    ProviderAttemptLimitError,
+    ProviderCallsClosedError,
+)
 
 
 class LedgerConflictError(RuntimeError):
@@ -1017,30 +1022,61 @@ class LedgerRepository:
         stage: str,
         round_number: int,
         attempt_number: int,
+        max_attempt_number: int,
         provider: str,
         model: str,
         started_at: datetime,
-    ) -> str:
-        """Record a provider attempt before it can leave. Idempotent for the same attempt."""
-        call_id = deterministic_id(
-            "pcall", session_id, slot, stage, round_number, attempt_number
-        )
+    ) -> int:
+        """Journal a provider attempt before it can leave and return its number: the next after
+        every attempt already journaled for this reviewer call (never reused -- a crashed or
+        concurrent runner's attempt keeps its row), and at least ``attempt_number``. Under the
+        review session's row lock, which every state change also takes: refused when the session
+        can make no more provider calls (``ProviderCallsClosedError``) or the number would pass
+        ``max_attempt_number`` (``ProviderAttemptLimitError``). Nothing is written when
+        refused."""
         with self._sessions.begin() as db:
-            if db.get(ProviderCallRecord, call_id) is None:
-                db.add(
-                    ProviderCallRecord(
-                        call_id=call_id,
-                        session_id=session_id,
-                        slot=slot,
-                        stage=stage,
-                        round=round_number,
-                        attempt_number=attempt_number,
-                        provider=provider,
-                        model=model,
-                        started_at=normalize_instant(started_at),
-                    )
+            session = db.scalar(
+                select(ReviewSessionRecord)
+                .where(ReviewSessionRecord.session_id == session_id)
+                .with_for_update()
+            )
+            if session is None:
+                raise LookupError(f"unknown review session {session_id!r}")
+            if provider_calls_closed(session.current_state):
+                raise ProviderCallsClosedError(
+                    f"review session {session_id!r} is {session.current_state}: it makes no "
+                    "more provider calls"
                 )
-        return call_id
+            highest = db.scalar(
+                select(func.max(ProviderCallRecord.attempt_number)).where(
+                    ProviderCallRecord.session_id == session_id,
+                    ProviderCallRecord.slot == slot,
+                    ProviderCallRecord.stage == stage,
+                    ProviderCallRecord.round == round_number,
+                )
+            )
+            number = max(attempt_number, (highest or 0) + 1)
+            if number > max_attempt_number:
+                raise ProviderAttemptLimitError(
+                    f"reviewer call {slot}/{stage}/r{round_number} has used all "
+                    f"{max_attempt_number} provider attempts"
+                )
+            db.add(
+                ProviderCallRecord(
+                    call_id=deterministic_id(
+                        "pcall", session_id, slot, stage, round_number, number
+                    ),
+                    session_id=session_id,
+                    slot=slot,
+                    stage=stage,
+                    round=round_number,
+                    attempt_number=number,
+                    provider=provider,
+                    model=model,
+                    started_at=normalize_instant(started_at),
+                )
+            )
+        return number
 
     def finish_provider_call(
         self,
