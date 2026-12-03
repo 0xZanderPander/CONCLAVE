@@ -501,3 +501,42 @@ def test_an_answer_proves_the_request_left_even_if_an_adapter_forgets_to_say():
     with pytest.raises(ReviewerProviderExhaustedError):
         _runtime(Forgetful(), journal).review(_call(max_attempts=1))
     assert journal.events[1][4:6] == (True, "gen_9")
+
+
+_NO_OUTPUT = {
+    "openai": {"id": "gen_known_bill", "status": "completed", "output": []},
+    "anthropic": {
+        "id": "gen_known_bill",
+        "type": "message",
+        "stop_reason": "end_turn",
+        "content": [],
+    },
+    "google": {"id": "gen_known_bill", "status": "completed", "steps": []},
+}
+
+
+@pytest.mark.parametrize("kind", ["anthropic", "google", "openai"])
+def test_a_completed_answer_without_output_keeps_its_generation(kind):
+    """Codex P2 at 96f4905: a billed response that carried no usable output (or a refusal)
+    still names its generation, so the caller can cost it."""
+    journal = Journal()
+    answer = _NO_OUTPUT[kind]
+    with pytest.raises(ReviewerProviderExhaustedError):
+        _runtime(_adapter(kind, lambda r: httpx.Response(200, json=answer)), journal, kind).review(
+            _call(provider=kind, max_attempts=1)
+        )
+    assert journal.events[1][2:6] == ("permanent_failure", None, True, "gen_known_bill")
+
+
+def test_a_refusal_keeps_its_generation():
+    refusal = {
+        "id": "gen_known_bill",
+        "status": "completed",
+        "output": [{"type": "message", "content": [{"type": "refusal", "refusal": "no"}]}],
+    }
+    journal = Journal()
+    with pytest.raises(ReviewerProviderExhaustedError):
+        _runtime(_openai(lambda r: httpx.Response(200, json=refusal)), journal).review(
+            _call(max_attempts=1)
+        )
+    assert journal.events[1][2:6] == ("permanent_failure", None, True, "gen_known_bill")

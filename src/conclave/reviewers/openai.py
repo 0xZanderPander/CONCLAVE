@@ -16,6 +16,7 @@ from conclave.reviewers.runtime import (
     RetryableReviewerProviderError,
     ReviewCall,
     ReviewerBudgetExceededError,
+    ReviewerProviderError,
 )
 
 _RETRYABLE_STATUS_CODES = {408, 409, 429, 500, 502, 503, 504}
@@ -213,6 +214,11 @@ class OpenAIResponsesProvider:
             )
         try:
             output = json.loads(_output_text(document))
+        except ReviewerProviderError as exc:  # a refusal or no output: the call was still made
+            exc.provider_request_id = exc.provider_request_id or provider_request_id
+            if exc.provider_response_id is None and isinstance(response_id, str):
+                exc.provider_response_id = response_id
+            raise
         except json.JSONDecodeError as exc:
             raise PermanentReviewerProviderError(
                 "the provider output was not valid JSON",
