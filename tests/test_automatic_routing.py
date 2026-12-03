@@ -1,9 +1,14 @@
+import asyncio
 from copy import deepcopy
 from datetime import UTC, datetime
 
+import httpx
 import pytest
+from sqlalchemy import update
 
+from conclave.api.app import create_app
 from conclave.auditing.verification import AuditVerifier
+from conclave.config import Settings
 from conclave.contracts.validation import ContractValidationError
 from conclave.domain.enums import (
     RecommendationCategory,
@@ -14,6 +19,8 @@ from conclave.domain.enums import (
 from conclave.events.models import DomainEventType
 from conclave.fixtures import load_design_plan_revisions, load_request_fixture
 from conclave.intake import ReviewIntakeService
+from conclave.ledger.models import ReviewerInvocationRecord
+from conclave.ledger.repository import ReviewRecoveryError
 from conclave.orchestration.service import ReviewOrchestrator
 from conclave.reviewers.prompts import (
     REVIEWER_A_CROSS_PROMPT_VERSION,
@@ -32,6 +39,7 @@ from conclave.reviewers.runtime import (
     FakeReviewerRuntime,
     PeerClaimReview,
     PermanentReviewerProviderError,
+    ProviderCallsClosedError,
     ProviderRegistryRuntime,
     RecommendedAction,
     ReviewCall,
@@ -537,6 +545,8 @@ def test_operator_can_recover_one_failed_cross_review_without_losing_history() -
         failed_session = repository.get_session(accepted.session_id)
         assert failed_session is not None
         assert failed_session.current_state == ReviewState.CROSS_REVIEW_FAILED.value
+        # No lifetime limit in this plan: recoverable, so still open for provider calls.
+        assert not repository.provider_calls_closed(accepted.session_id)
 
         recovered = repository.recover_cross_review(
             session_id=accepted.session_id,
@@ -590,7 +600,7 @@ class AlwaysFailingCrossReviewProvider:
         return _collect()
 
 
-def test_a_lifetime_attempt_limit_holds_across_operator_recoveries() -> None:
+def test_a_lifetime_attempt_limit_holds_across_operator_recoveries(monkeypatch) -> None:
     engine = create_test_engine()
     repository = create_test_repository(engine)
     try:
@@ -614,19 +624,60 @@ def test_a_lifetime_attempt_limit_holds_across_operator_recoveries() -> None:
         runtime = ProviderRegistryRuntime({"failing": provider}, max_attempts=1)
         orchestrator = ReviewOrchestrator(repository, runtime)
 
-        with pytest.raises(ReviewerProviderExhaustedError):
-            orchestrator.run(accepted.session_id, now=datetime.now(UTC))
-        for _ in range(4):
+        def recover() -> None:
             repository.recover_cross_review(
                 session_id=accepted.session_id,
                 operator_id="operator_test",
                 reason="Provider access restored.",
                 recovered_at=datetime.now(UTC),
             )
+
+        def run() -> None:
             with pytest.raises(ReviewerProviderExhaustedError):
                 orchestrator.run(accepted.session_id, now=datetime.now(UTC))
 
-        # Five runs, but only two attempts ever reach the provider.
+        def closed() -> bool:
+            return repository.provider_calls_closed(accepted.session_id)
+
+        run()
+        assert not closed()                      # one lifetime attempt left: recoverable
+        recover()
+        run()
+        # Both lifetime attempts spent: the failed cross review is final, and closed.
+        assert closed()
+        with pytest.raises(ReviewRecoveryError, match="every provider attempt"):
+            recover()
+        with pytest.raises(ProviderCallsClosedError):
+            repository.start_provider_call(
+                session_id=accepted.session_id,
+                slot="B",
+                stage=ReviewStage.CROSS_REVIEW.value,
+                round_number=2,
+                attempt_number=1,
+                max_attempt_number=2,
+                provider="failing",
+                model="m",
+                started_at=datetime.now(UTC),
+            )
+        app = create_app(
+            settings=Settings(database_url="sqlite+pysqlite://"),
+            engine=engine,
+            seed_design_fixtures=False,
+        )
+        async def provider_calls() -> httpx.Response:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                return await client.get(f"/reviews/{accepted.session_id}/provider-calls")
+
+        response = asyncio.run(provider_calls())
+        assert response.status_code == 200
+        assert response.json()["calls_closed"] is True
+
+        # Even a recovery that slipped past the check gets no call: the runtime caps it too.
+        monkeypatch.setattr(type(repository), "_lifetime_spent", lambda *args: False)
+        assert not closed()
+        recover()
+        run()
         assert provider.cross_review_a_calls == 2
         journal = [
             call
@@ -738,5 +789,46 @@ def test_invalid_task_pack_output_fails_before_completed_assessment_is_stored() 
         assert len(invocations) == 1
         assert invocations[0].status == "failed"
         assert invocations[0].assessment_payload is None
+    finally:
+        engine.dispose()
+
+
+def test_a_failed_cross_review_recovery_cannot_resume_is_closed() -> None:
+    engine = create_test_engine()
+    repository = create_test_repository(engine)
+    try:
+        for revision in load_design_plan_revisions():
+            slots = {
+                slot: schedule.model_copy(update={"provider": "failing"})
+                for slot, schedule in revision.slots.items()
+            }
+            repository.add_plan_revision(revision.model_copy(update={"slots": slots}))
+        accepted = ReviewIntakeService(repository).accept(
+            load_request_fixture("04-surviving-reviewer-conflict.json")
+        )
+        runtime = ProviderRegistryRuntime(
+            {"failing": AlwaysFailingCrossReviewProvider()}, max_attempts=1
+        )
+        with pytest.raises(ReviewerProviderExhaustedError):
+            ReviewOrchestrator(repository, runtime).run(
+                accepted.session_id, now=datetime.now(UTC)
+            )
+        assert not repository.provider_calls_closed(accepted.session_id)
+        # No single failed invocation to resume (recovery refuses): the failure is final.
+        with engine.begin() as connection:
+            connection.execute(
+                update(ReviewerInvocationRecord)
+                .where(ReviewerInvocationRecord.session_id == accepted.session_id)
+                .where(ReviewerInvocationRecord.status == "failed")
+                .values(status="cancelled")
+            )
+        assert repository.provider_calls_closed(accepted.session_id)
+        with pytest.raises(ReviewRecoveryError, match="exactly one failed invocation"):
+            repository.recover_cross_review(
+                session_id=accepted.session_id,
+                operator_id="operator_test",
+                reason="Provider access restored.",
+                recovered_at=datetime.now(UTC),
+            )
     finally:
         engine.dispose()

@@ -63,7 +63,9 @@ _TERMINAL_STATES = frozenset(
 
 
 # States in which a review makes no more provider calls: adjudication is over, or the session
-# ended. Not CROSS_REVIEW_FAILED: a recovery can take it back into cross-review. A provider call
+# ended. Not CROSS_REVIEW_FAILED: a recovery can take it back into cross-review -- unless the
+# failed call has used every attempt its plan's max_lifetime_attempts allows, which the ledger
+# checks (``LedgerRepository.provider_calls_closed``). A provider call
 # is journaled -- and so can be sent -- only outside these states, under the session's lock.
 PROVIDER_CALLS_CLOSED_STATES = frozenset(
     {

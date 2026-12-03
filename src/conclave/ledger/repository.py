@@ -1042,7 +1042,7 @@ class LedgerRepository:
             )
             if session is None:
                 raise LookupError(f"unknown review session {session_id!r}")
-            if provider_calls_closed(session.current_state):
+            if self._calls_closed(db, session):
                 raise ProviderCallsClosedError(
                     f"review session {session_id!r} is {session.current_state}: it makes no "
                     "more provider calls"
@@ -1334,6 +1334,67 @@ class LedgerRepository:
             db.flush()
             return record
 
+    def provider_calls_closed(self, session_id: str) -> bool:
+        """Whether the review will make no more provider calls: its state says so, or it is
+        stopped in a failed cross review that no recovery can resume (below)."""
+        with self._sessions() as db:
+            session = db.get(ReviewSessionRecord, session_id)
+            if session is None:
+                raise LookupError(f"unknown review session {session_id!r}")
+            return self._calls_closed(db, session)
+
+    def _calls_closed(self, db: Session, session: ReviewSessionRecord) -> bool:
+        if provider_calls_closed(session.current_state):
+            return True
+        if session.current_state != ReviewState.CROSS_REVIEW_FAILED.value:
+            return False
+        failed = list(
+            db.scalars(
+                select(ReviewerInvocationRecord).where(
+                    ReviewerInvocationRecord.session_id == session.session_id,
+                    ReviewerInvocationRecord.stage == ReviewStage.CROSS_REVIEW.value,
+                    ReviewerInvocationRecord.status == "failed",
+                )
+            )
+        )
+        # Recovery resumes exactly one failed invocation; anything else cannot be recovered.
+        return len(failed) != 1 or self._lifetime_spent(db, session, failed[0])
+
+    def _lifetime_spent(
+        self,
+        db: Session,
+        session: ReviewSessionRecord,
+        invocation: ReviewerInvocationRecord,
+    ) -> bool:
+        """Whether a failed cross-review call has journaled every provider attempt its plan's
+        ``max_lifetime_attempts`` allows: a recovery could make no call, so the failed cross
+        review is final."""
+        record = db.scalar(
+            select(ReviewPlanRevisionRecord).where(
+                ReviewPlanRevisionRecord.plan_id == session.plan_id,
+                ReviewPlanRevisionRecord.revision == session.plan_revision,
+            )
+        )
+        if record is None:
+            return False
+        revision = ReviewPlanRevision.model_validate(record.configuration)
+        schedule = revision.slots.get(ReviewerSlot(invocation.reviewer_slot))
+        if schedule is None:
+            return False
+        policy = schedule.provider_policy_for_stage(ReviewStage.CROSS_REVIEW)
+        lifetime = policy.max_lifetime_attempts
+        if lifetime is None:
+            return False
+        highest = db.scalar(
+            select(func.max(ProviderCallRecord.attempt_number)).where(
+                ProviderCallRecord.session_id == session.session_id,
+                ProviderCallRecord.slot == invocation.reviewer_slot,
+                ProviderCallRecord.stage == ReviewStage.CROSS_REVIEW.value,
+                ProviderCallRecord.round == invocation.round,
+            )
+        )
+        return (highest or 0) >= lifetime
+
     def recover_cross_review(
         self,
         *,
@@ -1378,6 +1439,11 @@ class LedgerRepository:
                     "cross-review recovery requires exactly one failed invocation"
                 )
             invocation = failed[0]
+            if self._lifetime_spent(db, session, invocation):
+                raise ReviewRecoveryError(
+                    f"Reviewer {invocation.reviewer_slot}'s cross review has used every provider "
+                    "attempt its plan allows; the review is closed"
+                )
             invocation.status = "pending"
             invocation.last_error = None
             invocation.completed_at = None
