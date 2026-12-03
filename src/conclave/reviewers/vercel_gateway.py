@@ -51,6 +51,7 @@ class VercelGatewayProvider(OpenAIResponsesProvider):
         # a silent mis-route or a 404 with a cost. Refuse it before any call.
         if "/" not in call.model or call.model.startswith("/") or call.model.endswith("/"):
             raise PermanentReviewerProviderError(
-                "Vercel AI Gateway models must be vendor-prefixed, e.g. openai/gpt-5.6-terra"
+                "Vercel AI Gateway models must be vendor-prefixed, e.g. openai/gpt-5.6-terra",
+                request_sent=False,
             )
         return super().invoke(call)

@@ -315,6 +315,43 @@ class ReviewerProviderAttemptRecord(Base):
     completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
+class ProviderCallRecord(Base):
+    """One provider attempt, written BEFORE the request can leave and completed with its
+    outcome (once). A started row with no outcome is a call whose result is unknown -- e.g.
+    the process died mid-request. Readable by the session's caller, who may need to account for
+    every call its review made."""
+
+    __tablename__ = "provider_calls"
+    __table_args__ = (
+        UniqueConstraint(
+            "session_id",
+            "slot",
+            "stage",
+            "round",
+            "attempt_number",
+            name="uq_provider_call",
+        ),
+    )
+
+    call_id: Mapped[str] = mapped_column(String(160), primary_key=True)
+    session_id: Mapped[str] = mapped_column(
+        ForeignKey("review_sessions.session_id"), nullable=False, index=True
+    )
+    slot: Mapped[str] = mapped_column(String(10), nullable=False)
+    stage: Mapped[str] = mapped_column(String(60), nullable=False)
+    round: Mapped[int] = mapped_column(Integer, nullable=False)
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    provider: Mapped[str] = mapped_column(String(80), nullable=False)
+    model: Mapped[str] = mapped_column(String(200), nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str | None] = mapped_column(String(40))
+    provider_response_id: Mapped[str | None] = mapped_column(String(200))
+    http_status: Mapped[int | None] = mapped_column(Integer)
+    request_sent: Mapped[bool | None] = mapped_column(Boolean)
+    error_type: Mapped[str | None] = mapped_column(String(100))
+
+
 class ReviewResultRecord(Base):
     __tablename__ = "review_results"
     __table_args__ = (UniqueConstraint("session_id", name="uq_review_result_session"),)

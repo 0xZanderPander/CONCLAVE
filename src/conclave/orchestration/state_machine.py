@@ -62,6 +62,24 @@ _TERMINAL_STATES = frozenset(
 )
 
 
+# States in which a review makes no more provider calls: adjudication is over, or the session
+# ended. Not CROSS_REVIEW_FAILED: a recovery can take it back into cross-review. A provider call
+# is journaled -- and so can be sent -- only outside these states, under the session's lock.
+PROVIDER_CALLS_CLOSED_STATES = frozenset(
+    {
+        ReviewState.AUTO_RESOLVED,
+        ReviewState.CALLER_DECISION_REQUIRED,
+        ReviewState.RESULT_RETURNED,
+        ReviewState.FEEDBACK_PENDING,
+    }
+    | (_TERMINAL_STATES - {ReviewState.CROSS_REVIEW_FAILED})
+)
+
+
+def provider_calls_closed(state: ReviewState | str) -> bool:
+    return ReviewState(state) in PROVIDER_CALLS_CLOSED_STATES
+
+
 def allowed_targets(state: ReviewState) -> frozenset[ReviewState]:
     if state in _TERMINAL_STATES:
         return frozenset()

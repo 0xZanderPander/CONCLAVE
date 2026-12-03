@@ -15,6 +15,7 @@ from conclave.reviewers.runtime import (
     RetryableReviewerProviderError,
     ReviewCall,
     ReviewerBudgetExceededError,
+    ReviewerProviderError,
 )
 
 _RETRYABLE_STATUS_CODES = {408, 409, 429, 500, 502, 503, 504}
@@ -88,7 +89,9 @@ def _output_text(document: dict[str, Any]) -> str:
             ):
                 chunks.append(content["text"])
     if not chunks:
-        raise PermanentReviewerProviderError("the provider returned no structured output")
+        raise PermanentReviewerProviderError(
+            "the provider returned no structured output", request_sent=True
+        )
     return "".join(chunks)
 
 
@@ -118,7 +121,7 @@ class GeminiInteractionsProvider:
             contract = provider_contract_for(call)
             validate_provider_context(call)
         except (LookupError, ValueError) as exc:
-            raise PermanentReviewerProviderError(str(exc)) from exc
+            raise PermanentReviewerProviderError(str(exc), request_sent=False) from exc
 
         context = {
             "session_id": call.session_id,
@@ -150,7 +153,8 @@ class GeminiInteractionsProvider:
         policy = call.provider_policy
         if total_input_characters > policy.max_input_characters:
             raise ReviewerBudgetExceededError(
-                "the reviewer request exceeds its approved input-size ceiling"
+                "the reviewer request exceeds its approved input-size ceiling",
+                request_sent=False,
             )
         conservative_cost_ceiling = (
             total_input_characters * policy.input_cost_per_million_usd
@@ -158,7 +162,8 @@ class GeminiInteractionsProvider:
         ) / 1_000_000
         if conservative_cost_ceiling > policy.max_cost_usd:
             raise ReviewerBudgetExceededError(
-                "the reviewer request exceeds its approved preflight cost ceiling"
+                "the reviewer request exceeds its approved preflight cost ceiling",
+                request_sent=False,
             )
 
         payload = {
@@ -211,6 +216,8 @@ class GeminiInteractionsProvider:
             raise error_type(
                 f"the provider returned HTTP {response.status_code}",
                 provider_request_id=provider_request_id,
+                http_status=response.status_code,
+                request_sent=True,
             )
         try:
             document = response.json()
@@ -218,11 +225,13 @@ class GeminiInteractionsProvider:
             raise PermanentReviewerProviderError(
                 "the provider returned an unreadable response",
                 provider_request_id=provider_request_id,
+                request_sent=True,
             ) from exc
         if not isinstance(document, dict):
             raise PermanentReviewerProviderError(
                 "the provider returned an invalid response envelope",
                 provider_request_id=provider_request_id,
+                request_sent=True,
             )
         response_id = document.get("id")
         status = document.get("status")
@@ -231,14 +240,21 @@ class GeminiInteractionsProvider:
                 f"the provider response ended with status {status!r}",
                 provider_request_id=provider_request_id,
                 provider_response_id=(response_id if isinstance(response_id, str) else None),
+                request_sent=True,
             )
         try:
             output = json.loads(_output_text(document))
+        except ReviewerProviderError as exc:  # a refusal or no output: the call was still made
+            exc.provider_request_id = exc.provider_request_id or provider_request_id
+            if exc.provider_response_id is None and isinstance(response_id, str):
+                exc.provider_response_id = response_id
+            raise
         except json.JSONDecodeError as exc:
             raise PermanentReviewerProviderError(
                 "the provider output was not valid JSON",
                 provider_request_id=provider_request_id,
                 provider_response_id=(response_id if isinstance(response_id, str) else None),
+                request_sent=True,
             ) from exc
 
         usage_document = document.get("usage")

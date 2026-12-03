@@ -31,6 +31,7 @@ from conclave.ledger.models import (
     EventDeliveryRecord,
     EventStreamRecord,
     EventSubscriptionRecord,
+    ProviderCallRecord,
     RequestSnapshotRecord,
     ReviewerEvaluationCandidateRecord,
     ReviewerInvocationRecord,
@@ -47,11 +48,16 @@ from conclave.ledger.models import (
     TaskPackRevisionRecord,
 )
 from conclave.orchestration.state_machine import (
+    provider_calls_closed,
     validate_recovery_transition,
     validate_transition,
 )
 from conclave.plans.models import ReviewPlanRevision
-from conclave.reviewers.runtime import ProviderAttempt
+from conclave.reviewers.runtime import (
+    ProviderAttempt,
+    ProviderAttemptLimitError,
+    ProviderCallsClosedError,
+)
 
 
 class LedgerConflictError(RuntimeError):
@@ -1007,6 +1013,124 @@ class LedgerRepository:
             )
             db.flush()
             return record
+
+    def start_provider_call(
+        self,
+        *,
+        session_id: str,
+        slot: str,
+        stage: str,
+        round_number: int,
+        attempt_number: int,
+        max_attempt_number: int,
+        provider: str,
+        model: str,
+        started_at: datetime,
+    ) -> int:
+        """Journal a provider attempt before it can leave and return its number: the next after
+        every attempt already journaled for this reviewer call (never reused -- a crashed or
+        concurrent runner's attempt keeps its row), and at least ``attempt_number``. Under the
+        review session's row lock, which every state change also takes: refused when the session
+        can make no more provider calls (``ProviderCallsClosedError``) or the number would pass
+        ``max_attempt_number`` (``ProviderAttemptLimitError``). Nothing is written when
+        refused."""
+        with self._sessions.begin() as db:
+            session = db.scalar(
+                select(ReviewSessionRecord)
+                .where(ReviewSessionRecord.session_id == session_id)
+                .with_for_update()
+            )
+            if session is None:
+                raise LookupError(f"unknown review session {session_id!r}")
+            if provider_calls_closed(session.current_state):
+                raise ProviderCallsClosedError(
+                    f"review session {session_id!r} is {session.current_state}: it makes no "
+                    "more provider calls"
+                )
+            highest = db.scalar(
+                select(func.max(ProviderCallRecord.attempt_number)).where(
+                    ProviderCallRecord.session_id == session_id,
+                    ProviderCallRecord.slot == slot,
+                    ProviderCallRecord.stage == stage,
+                    ProviderCallRecord.round == round_number,
+                )
+            )
+            number = max(attempt_number, (highest or 0) + 1)
+            if number > max_attempt_number:
+                raise ProviderAttemptLimitError(
+                    f"reviewer call {slot}/{stage}/r{round_number} has used all "
+                    f"{max_attempt_number} provider attempts"
+                )
+            db.add(
+                ProviderCallRecord(
+                    call_id=deterministic_id(
+                        "pcall", session_id, slot, stage, round_number, number
+                    ),
+                    session_id=session_id,
+                    slot=slot,
+                    stage=stage,
+                    round=round_number,
+                    attempt_number=number,
+                    provider=provider,
+                    model=model,
+                    started_at=normalize_instant(started_at),
+                )
+            )
+        return number
+
+    def finish_provider_call(
+        self,
+        *,
+        session_id: str,
+        slot: str,
+        stage: str,
+        round_number: int,
+        attempt: ProviderAttempt,
+    ) -> None:
+        """Complete a started provider attempt with its outcome. Set once; a repeat with the
+        same outcome is a no-op, a different one is refused."""
+        call_id = deterministic_id(
+            "pcall", session_id, slot, stage, round_number, attempt.attempt_number
+        )
+        outcome = {
+            "completed_at": normalize_instant(attempt.completed_at),
+            "status": attempt.status,
+            "provider_response_id": attempt.provider_response_id,
+            "http_status": attempt.http_status,
+            "request_sent": attempt.request_sent,
+            "error_type": attempt.error_type,
+        }
+        with self._sessions.begin() as db:
+            record = db.scalar(
+                select(ProviderCallRecord)
+                .where(ProviderCallRecord.call_id == call_id)
+                .with_for_update()
+            )
+            if record is None:
+                raise LookupError(f"provider call {call_id!r} was not started")
+            if record.completed_at is not None:
+                current = {key: getattr(record, key) for key in outcome}
+                current["completed_at"] = normalize_instant(record.completed_at)
+                if current != outcome:
+                    raise LedgerConflictError(
+                        f"provider call {call_id!r} already has a different outcome"
+                    )
+                return
+            for key, value in outcome.items():
+                setattr(record, key, value)
+
+    def list_provider_calls(self, session_id: str) -> list[ProviderCallRecord]:
+        with self._sessions() as db:
+            return list(
+                db.scalars(
+                    select(ProviderCallRecord)
+                    .where(ProviderCallRecord.session_id == session_id)
+                    .order_by(
+                        ProviderCallRecord.started_at,
+                        ProviderCallRecord.call_id,
+                    )
+                )
+            )
 
     def record_provider_attempts(
         self,

@@ -28,6 +28,7 @@ from conclave.ledger.repository import (
     create_schema,
 )
 from conclave.orchestration.service import FixturePath, ReviewOrchestrator
+from conclave.orchestration.state_machine import provider_calls_closed
 from conclave.reviewers.factory import build_reviewer_runtime
 from conclave.reviewers.runtime import ReviewerRuntime
 from conclave.scheduling.service import SchedulerService
@@ -228,6 +229,48 @@ def create_app(
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"review_session_id": session_id, "state": state.value}
+
+    @app.get("/reviews/{session_id}/provider-calls")
+    def get_provider_calls(
+        session_id: str,
+        principal: Annotated[CallerPrincipal, Depends(read_dependency)],
+    ) -> dict[str, Any]:
+        """Every provider attempt this review made, journaled before it could leave: its
+        outcome (response id, the HTTP status of an error answer, whether it was sent) or none
+        yet. For a caller that accounts for the model calls its reviews make."""
+        authorize_session(principal, session_id)
+        # The state is read BEFORE the calls. A call is journaled only while the session can
+        # make calls, under the same row lock as every state change: so when ``calls_closed`` is
+        # true, the list holds every call this review will ever make (outcomes may still land).
+        record = repository.get_session(session_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="review session not found")
+        calls = repository.list_provider_calls(session_id)
+        return {
+            "review_session_id": session_id,
+            "state": record.current_state,
+            "calls_closed": provider_calls_closed(record.current_state),
+            "calls": [
+                {
+                    "slot": call.slot,
+                    "stage": call.stage,
+                    "round": call.round,
+                    "attempt_number": call.attempt_number,
+                    "provider": call.provider,
+                    "model": call.model,
+                    "started_at": call.started_at.isoformat(),
+                    "completed_at": (
+                        call.completed_at.isoformat() if call.completed_at else None
+                    ),
+                    "status": call.status,
+                    "provider_response_id": call.provider_response_id,
+                    "http_status": call.http_status,
+                    "request_sent": call.request_sent,
+                    "error_type": call.error_type,
+                }
+                for call in calls
+            ],
+        }
 
     @app.get("/reviews/{session_id}/result")
     def get_review_result(
