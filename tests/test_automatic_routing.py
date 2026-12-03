@@ -577,6 +577,70 @@ def test_operator_can_recover_one_failed_cross_review_without_losing_history() -
         engine.dispose()
 
 
+class AlwaysFailingCrossReviewProvider:
+    def __init__(self) -> None:
+        self.cross_review_a_calls = 0
+
+    def invoke(self, call: ReviewCall) -> Assessment:
+        if call.slot == ReviewerSlot.A and call.stage == ReviewStage.CROSS_REVIEW:
+            self.cross_review_a_calls += 1
+            raise PermanentReviewerProviderError("simulated cross-review failure")
+        if call.stage == ReviewStage.INDEPENDENT and call.slot == ReviewerSlot.A:
+            return _pause()
+        return _collect()
+
+
+def test_a_lifetime_attempt_limit_holds_across_operator_recoveries() -> None:
+    engine = create_test_engine()
+    repository = create_test_repository(engine)
+    try:
+        for revision in load_design_plan_revisions():
+            slots = {}
+            for slot, schedule in revision.slots.items():
+                policy = schedule.provider_policy_for_stage(ReviewStage.CROSS_REVIEW)
+                slots[slot] = schedule.model_copy(
+                    update={
+                        "provider": "failing",
+                        "cross_review_provider_policy": policy.model_copy(
+                            update={"max_lifetime_attempts": 2}
+                        ),
+                    }
+                )
+            repository.add_plan_revision(revision.model_copy(update={"slots": slots}))
+        accepted = ReviewIntakeService(repository).accept(
+            load_request_fixture("04-surviving-reviewer-conflict.json")
+        )
+        provider = AlwaysFailingCrossReviewProvider()
+        runtime = ProviderRegistryRuntime({"failing": provider}, max_attempts=1)
+        orchestrator = ReviewOrchestrator(repository, runtime)
+
+        with pytest.raises(ReviewerProviderExhaustedError):
+            orchestrator.run(accepted.session_id, now=datetime.now(UTC))
+        for _ in range(4):
+            repository.recover_cross_review(
+                session_id=accepted.session_id,
+                operator_id="operator_test",
+                reason="Provider access restored.",
+                recovered_at=datetime.now(UTC),
+            )
+            with pytest.raises(ReviewerProviderExhaustedError):
+                orchestrator.run(accepted.session_id, now=datetime.now(UTC))
+
+        # Five runs, but only two attempts ever reach the provider.
+        assert provider.cross_review_a_calls == 2
+        journal = [
+            call
+            for call in repository.list_provider_calls(accepted.session_id)
+            if call.slot == "A" and call.stage == ReviewStage.CROSS_REVIEW.value
+        ]
+        assert sorted(call.attempt_number for call in journal) == [1, 2]
+        session = repository.get_session(accepted.session_id)
+        assert session is not None
+        assert session.current_state == ReviewState.CROSS_REVIEW_FAILED.value
+    finally:
+        engine.dispose()
+
+
 def test_reviewer_c_select_a_publishes_a_cross_review_assessment() -> None:
     document = load_request_fixture("04-surviving-reviewer-conflict.json")
     engine, repository, accepted, _runtime, _state, result = _run(

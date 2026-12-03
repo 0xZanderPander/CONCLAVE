@@ -26,4 +26,4 @@ CLAIM_LEVEL: dict[AnswerStance, int] = {
     AnswerStance.PARTIAL: 1,
     AnswerStance.ANSWERED: 2,
 }
-"""How much a stance claims. A merge keeps the stance claiming least."""
+"""How much a stance claims; sets the comparator's stance distance."""

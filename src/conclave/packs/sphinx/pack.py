@@ -1,8 +1,9 @@
 """The sphinx pack: Conclave configured to write a research brief.
 
 Three seats answer one question about a project from the supplied material and what their
-models already know -- no browsing, no tools -- cross-review, and a judge breaks surviving
-disagreement; the caller receives one brief and decides what to do with it. A pack never learns
+models already know -- no browsing, no tools -- cross-review, and a judge always decides between
+the answers (two briefs are never merged by the comparator); the caller receives one brief and
+decides what to do with it. A pack never learns
 who calls it.
 """
 
@@ -218,7 +219,14 @@ class SphinxPack(ReviewPack):
         }
 
     def result_extensions(self, final: BaseModel) -> dict[str, Any]:
-        return {}
+        # Parallel to ``claims``: the shared public claim has no type, and a caller needs it to
+        # tell a finding read in its own material from the panel's reasoning or model knowledge.
+        assert isinstance(final, ResearchBrief)
+        return {"claim_types": [claim.claim_type for claim in final.claims]}
+
+    @property
+    def result_extension_keys(self) -> tuple[str, ...]:
+        return ("claim_types",)
 
     def validate_result(self, document: dict[str, Any], request: dict[str, Any]) -> None:
         errors = sorted(self._result_validator.iter_errors(document), key=lambda e: list(e.path))
@@ -228,6 +236,8 @@ class SphinxPack(ReviewPack):
                 location = ".".join(str(part) for part in error.path) or "$"
                 messages.append(f"{location}: {error.message}")
             raise ContractValidationError("\n".join(messages))
+        if len(document["claim_types"]) != len(document["claims"]):
+            raise ContractValidationError("research brief: claim_types must match claims")
         if document["request_idempotency_key"] != request["idempotency_key"]:
             raise ContractValidationError("research brief: idempotency correlation does not match")
         if document["occurrence_id"] != request["review_trigger"]["occurrence_id"]:

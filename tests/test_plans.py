@@ -90,3 +90,53 @@ def test_provider_limits_can_be_tuned_by_review_stage() -> None:
         schedule.provider_policy_for_stage(ReviewStage.JUDGING).max_input_characters
         == 60_000
     )
+
+
+# Content hashes of plan revisions seeded before ``max_lifetime_attempts`` existed. A reseed
+# refuses a changed hash, so adding a policy field must not change them.
+_SEEDED_PLAN_HASHES = {
+    ("rp_meta_giveaway", 3): (
+        "sha256:ca1a5a164d7fa25255eb1b4aedce983727a266d0130752daffd9127523292a15"
+    ),
+    ("rp_meta_giveaway", 4): (
+        "sha256:e35b45b3d3632cd691841f820253b6b6d94ba99e7abe2813283b8f10471581fc"
+    ),
+    ("rp_vorago_venture", 1): (
+        "sha256:7476318f451094400c4f2b68eaa4f4a504ac7bbe61fa3cbd8e4ae482a423bddf"
+    ),
+    ("rp_vorago_venture", 2): (
+        "sha256:77df6a78489f9a3779dd95b2b4a4ca7c873f640d0aa47ec57b71087d2185a212"
+    ),
+    ("rp_vorago_venture", 3): (
+        "sha256:7945df817f63e139fcfdff861175c3409d874e19e4d6f02d042e340fab21ad32"
+    ),
+    ("rp_vorago_venture", 4): (
+        "sha256:0e6d070faf328cfee130f62bebb3ca599fdd795c34de1dd8346b3cb0dc78779b"
+    ),
+}
+
+
+def test_an_unset_lifetime_limit_leaves_seeded_plan_hashes_unchanged() -> None:
+    from conclave.fixtures import load_all_plan_revisions
+    from conclave.ledger.repository import canonical_hash
+    from conclave.plans.models import ProviderPolicy
+
+    assert "max_lifetime_attempts" not in ProviderPolicy().model_dump(mode="json")
+    capped = ProviderPolicy(max_lifetime_attempts=2).model_dump(mode="json")
+    assert capped["max_lifetime_attempts"] == 2
+    hashes = {
+        (revision.plan_id, revision.revision): canonical_hash(revision.model_dump(mode="json"))
+        for revision in load_all_plan_revisions()
+    }
+    for key, expected in _SEEDED_PLAN_HASHES.items():
+        assert hashes[key] == expected, key
+
+
+def test_the_research_plan_caps_every_call_at_two_attempts_for_life() -> None:
+    from conclave.domain.enums import ReviewStage
+    from conclave.fixtures import load_sphinx_plan_revisions
+
+    (revision,) = load_sphinx_plan_revisions()
+    for schedule in revision.slots.values():
+        for stage in ReviewStage:
+            assert schedule.provider_policy_for_stage(stage).max_lifetime_attempts == 2

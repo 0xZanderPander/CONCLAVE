@@ -48,6 +48,7 @@
     "status",
     "recommendation",
     "claims",
+    "claim_types",
     "disagreement",
     "comparison_history",
     "resolution",
@@ -176,6 +177,18 @@
             }
           }
         }
+      }
+    },
+    "claim_types": {
+      "description": "Each claim's type, in the order of claims: observation (read in the supplied material), inference or uncertainty (the panel's reasoning or model knowledge), policy_constraint.",
+      "type": "array",
+      "items": {
+        "enum": [
+          "observation",
+          "inference",
+          "policy_constraint",
+          "uncertainty"
+        ]
       }
     },
     "disagreement": {

@@ -216,9 +216,7 @@ class DevelopmentReviewerProvider:
             return ResearchJudgment(
                 verdict="insufficient_evidence",
                 summary="Fixture judge: neither brief is decisively supported.",
-                resolution_assessment=self._research_brief(call).model_copy(
-                    update={"category": "cannot_answer"}
-                ),
+                resolution_assessment=self._research_brief(call),
                 confidence=0.5,
                 evidence_quality="weak",
                 unresolved_claim_ids=tuple(available),

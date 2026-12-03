@@ -17,7 +17,7 @@ from conclave.intake import ReviewIntakeService
 from conclave.orchestration.service import ReviewOrchestrator
 from conclave.packs.claims import AssessmentClaim, PeerClaimReview
 from conclave.packs.registry import default_pack_registry
-from conclave.packs.sphinx import load_request_fixture
+from conclave.packs.sphinx import load_request_fixture, sphinx_pack
 from conclave.packs.sphinx.comparison import compare_research_briefs
 from conclave.packs.sphinx.config import default_config
 from conclave.packs.sphinx.models import (
@@ -84,6 +84,71 @@ def _repository_with_plan():
 
 def _ids(brief: ResearchBrief) -> list[str]:
     return [claim.claim_id for claim in brief.claims if isinstance(claim, AssessmentClaim)]
+
+
+class _PanelRuntime:
+    """A and B answer; cross review keeps each seat's own brief; C judges with ``verdict``."""
+
+    def __init__(self, a: ResearchBrief, b: ResearchBrief, verdict: str, summary: str) -> None:
+        self.a, self.b, self.verdict, self.summary = a, b, verdict, summary
+        self.calls = []
+
+    def review(self, call):
+        self.calls.append(call)
+        if call.stage == ReviewStage.INDEPENDENT:
+            if call.slot == ReviewerSlot.A:
+                return ReviewerExecution(output=self.a)
+            if call.slot == ReviewerSlot.B:
+                return ReviewerExecution(output=self.b)
+            return ReviewerExecution(output=_brief(statement="Judge C blind view."))
+        if call.stage == ReviewStage.CROSS_REVIEW:
+            own = self.a if call.slot == ReviewerSlot.A else self.b
+            peer_ids = [
+                claim.claim_id
+                for peer in call.peer_assessments
+                for claim in peer.assessment.claims
+            ]
+            return ReviewerExecution(
+                output=ResearchCrossReviewResponse(
+                    disposition="affirm",
+                    peer_claim_reviews=tuple(
+                        PeerClaimReview(
+                            claim_id=claim_id,
+                            position="challenge",
+                            summary="The peer overreaches.",
+                            evidence_references=("sections.goal.question",),
+                        )
+                        for claim_id in peer_ids
+                    ),
+                    assessment=own,
+                )
+            )
+        available = _ids(call.own_assessment.assessment) + [
+            claim_id
+            for item in call.cross_review_responses
+            for claim_id in _ids(item.response.assessment)
+        ]
+        return ReviewerExecution(
+            output=ResearchJudgment(
+                verdict=self.verdict,
+                selected_slot={"select_a": "A", "select_b": "B"}[self.verdict],
+                summary=self.summary,
+                confidence=0.6,
+                evidence_quality="weak",
+                supporting_claim_ids=tuple(available[:1]),
+                rejected_claim_ids=tuple(available[1:]),
+            )
+        )
+
+
+_FULL_PANEL = [
+    ("A", "independent"),
+    ("B", "independent"),
+    ("A", "cross_review"),
+    ("B", "cross_review"),
+    ("C", "independent"),
+    ("C", "judging"),
+]
 
 
 def _first_call_fails(brief: ResearchBrief, match: str) -> None:
@@ -187,26 +252,24 @@ def test_different_stances_never_merge() -> None:
     assert not result.merge_compatible and result.requires_cross_review
 
 
-def test_agreement_keeps_one_answer_whole_and_every_caveat() -> None:
-    long = " ".join(["word"] * 390)
-    left = _brief(confidence=0.7, risk="low", summary=f"{long} A", risks=("A's risk.",))
-    right = _brief(
-        confidence=0.6,
-        risk="medium",
-        summary=f"{long} B",
-        statement="Monthly commissaries dominate.",
-        risks=("B's risk.",),
+def test_matching_briefs_are_never_merged() -> None:
+    # Same stance, confidence, risk and evidence quality -- and opposite answers.
+    yes = _brief(
+        "answered", evidence_quality="adequate", open_questions=(), summary="Yes, the gap is real."
     )
-    result = compare_research_briefs(left, right, default_config())
-    assert not result.requires_cross_review
-    merged = result.merged_assessment
-    assert merged.summary == right.summary  # the less confident answer, never two joined
-    assert len(merged.summary.split()) <= default_config().max_answer_words
-    assert merged.risks == ("A's risk.", "B's risk.")
-    assert len(merged.claims) == 2
-    assert (merged.risk, merged.confidence, merged.material) == ("medium", 0.6, True)
-    tie = compare_research_briefs(_brief(summary="A"), _brief(summary="B"), default_config())
-    assert tie.merged_assessment.summary == "A"
+    no = _brief(
+        "answered",
+        evidence_quality="adequate",
+        open_questions=(),
+        summary="No: commissaries already rent by the hour.",
+    )
+    result = compare_research_briefs(yes, no, default_config())
+    assert result.weighted_distance == 0 and result.hard_triggers == ()
+    assert not result.merge_compatible and result.requires_cross_review
+    assert result.merged_assessment is None
+    same = compare_research_briefs(yes, yes, default_config())
+    assert not same.merge_compatible and same.requires_cross_review
+    assert same.merged_assessment is None
 
 
 # ------------------------------------------------------------------------ the rules
@@ -254,28 +317,41 @@ def test_the_callers_answer_limit_is_enforced() -> None:
 # ----------------------------------------------------------------------- end to end
 
 
-def test_agreeing_panel_returns_one_brief_for_the_caller() -> None:
+def test_opposite_answers_on_one_stance_go_to_cross_review_and_the_judge() -> None:
     engine, repository = _repository_with_plan()
     try:
         accepted = ReviewIntakeService(repository).accept(load_request_fixture())
-        runtime = FakeReviewerRuntime(
-            {
-                (ReviewerSlot.A, ReviewStage.INDEPENDENT, 1): _brief(),
-                (ReviewerSlot.B, ReviewStage.INDEPENDENT, 1): _brief(
-                    statement="Vendors sign monthly commissary contracts.",
-                    confidence=0.55,
-                ),
-            }
+        yes = _brief(
+            "answered",
+            evidence_quality="adequate",
+            open_questions=(),
+            summary="Yes, the gap is real.",
         )
+        no = _brief(
+            "answered",
+            evidence_quality="adequate",
+            open_questions=(),
+            summary="No: commissaries already rent by the hour.",
+            claims=(
+                _finding("Vendors sign monthly commissary contracts."),
+                _finding(
+                    "Hourly rental is common elsewhere, from general knowledge.",
+                    path="sections.evidence.project_description",
+                    kind="inference",
+                    alternatives=("The local market may differ.",),
+                ),
+            ),
+        )
+        runtime = _PanelRuntime(yes, no, "select_b", "B's answer fits the material better.")
         state = ReviewOrchestrator(repository, runtime).run(accepted.session_id, now=_NOW)
         assert state == ReviewState.RESULT_RETURNED
         result = repository.get_result(accepted.session_id)
-        assert result.path == "ab_agreement"
+        assert result.path == "c_tie_broken"
         document = result.document
         assert document["contract_version"] == "research-brief/v1"
         assert document["status"] == "caller_decision_required"
         recommendation = document["recommendation"]
-        assert recommendation["category"] == "partial"
+        assert recommendation["summary"] == "No: commissaries already rent by the hour."
         assert set(recommendation) == {
             "category",
             "summary",
@@ -284,12 +360,28 @@ def test_agreeing_panel_returns_one_brief_for_the_caller() -> None:
             "open_questions",
             "next_steps",
         }
-        assert len(document["claims"]) == 2
+        assert document["panel_metadata"]["tie_breaker"]["selected_slot"] == "B"
+        # Each claim's type rides beside it, so a caller can tell material from model knowledge.
+        assert [claim["statement"] for claim in document["claims"]] == [
+            "Vendors sign monthly commissary contracts.",
+            "Hourly rental is common elsewhere, from general knowledge.",
+        ]
+        assert document["claim_types"] == ["observation", "inference"]
+        pack = sphinx_pack()
+        request = load_request_fixture()
+        pack.validate_result(document, request)
+        with pytest.raises(ContractValidationError, match="claim_types must match claims"):
+            pack.validate_result({**document, "claim_types": ["observation"]}, request)
+        with pytest.raises(ContractValidationError, match="claim_types"):
+            pack.validate_result({**document, "claim_types": ["guess", "inference"]}, request)
+        missing = {key: value for key, value in document.items() if key != "claim_types"}
+        with pytest.raises(ContractValidationError, match="claim_types"):
+            pack.validate_result(missing, request)
+        assert [(call.slot.value, call.stage.value) for call in runtime.calls] == _FULL_PANEL
         for call in runtime.calls:
             assert call.task_pack_ref == "research-question/v1"
-            assert call.peer_assessments == ()
         assert AuditVerifier(repository).verify_session(accepted.session_id).path == (
-            "ab_agreement"
+            "c_tie_broken"
         )
     finally:
         engine.dispose()
@@ -307,58 +399,7 @@ def test_disagreement_runs_cross_review_and_judge() -> None:
             missing=("Any count of commissary operators.",),
         )
 
-        class Runtime:
-            def __init__(self) -> None:
-                self.calls = []
-
-            def review(self, call):
-                self.calls.append(call)
-                if call.stage == ReviewStage.INDEPENDENT:
-                    if call.slot == ReviewerSlot.A:
-                        return ReviewerExecution(output=a)
-                    if call.slot == ReviewerSlot.B:
-                        return ReviewerExecution(output=b)
-                    return ReviewerExecution(output=_brief(statement="Judge C blind view."))
-                if call.stage == ReviewStage.CROSS_REVIEW:
-                    own = a if call.slot == ReviewerSlot.A else b
-                    peer_ids = [
-                        claim.claim_id
-                        for peer in call.peer_assessments
-                        for claim in peer.assessment.claims
-                    ]
-                    return ReviewerExecution(
-                        output=ResearchCrossReviewResponse(
-                            disposition="affirm",
-                            peer_claim_reviews=tuple(
-                                PeerClaimReview(
-                                    claim_id=claim_id,
-                                    position="challenge",
-                                    summary="The peer overreaches.",
-                                    evidence_references=("sections.goal.question",),
-                                )
-                                for claim_id in peer_ids
-                            ),
-                            assessment=own,
-                        )
-                    )
-                available = _ids(call.own_assessment.assessment) + [
-                    claim_id
-                    for item in call.cross_review_responses
-                    for claim_id in _ids(item.response.assessment)
-                ]
-                return ReviewerExecution(
-                    output=ResearchJudgment(
-                        verdict="select_b",
-                        selected_slot="B",
-                        summary="B is right: nothing supplied sizes the gap.",
-                        confidence=0.6,
-                        evidence_quality="weak",
-                        supporting_claim_ids=tuple(available[:1]),
-                        rejected_claim_ids=tuple(available[1:]),
-                    )
-                )
-
-        runtime = Runtime()
+        runtime = _PanelRuntime(a, b, "select_b", "B is right: nothing supplied sizes the gap.")
         state = ReviewOrchestrator(repository, runtime).run(accepted.session_id, now=_NOW)
         assert state == ReviewState.RESULT_RETURNED
         result = repository.get_result(accepted.session_id)
@@ -367,14 +408,7 @@ def test_disagreement_runs_cross_review_and_judge() -> None:
         assert document["recommendation"]["category"] == "cannot_answer"
         assert "answer_polarity_conflict" in document["disagreement"]["hard_triggers"]
         assert document["panel_metadata"]["tie_breaker"]["selected_slot"] == "B"
-        assert [(call.slot.value, call.stage.value) for call in runtime.calls] == [
-            ("A", "independent"),
-            ("B", "independent"),
-            ("A", "cross_review"),
-            ("B", "cross_review"),
-            ("C", "independent"),
-            ("C", "judging"),
-        ]
+        assert [(call.slot.value, call.stage.value) for call in runtime.calls] == _FULL_PANEL
         assert AuditVerifier(repository).verify_session(accepted.session_id).path == (
             "c_tie_broken"
         )
