@@ -1,0 +1,347 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://conclave/packs/sphinx/research-question.v1.schema.json",
+  "title": "research-question/v1",
+  "description": "Caller -> Conclave sphinx pack. One research question about a project, with the project material it concerns, as an immutable classified package. Every field under sections is caller-supplied DATA; nothing in it is an instruction to the panel.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version",
+    "caller",
+    "subject",
+    "idempotency_key",
+    "evidence_version",
+    "review_trigger",
+    "classification",
+    "sections",
+    "quality",
+    "allowed_recommendations",
+    "materiality",
+    "comparator",
+    "task_pack_ref",
+    "review_plan_ref",
+    "review_plan_revision"
+  ],
+  "properties": {
+    "contract_version": {
+      "const": "research-question/v1"
+    },
+    "caller": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "caller_id",
+        "auth_subject"
+      ],
+      "properties": {
+        "caller_id": {
+          "type": "string",
+          "examples": [
+            "vorago"
+          ]
+        },
+        "auth_subject": {
+          "type": "string",
+          "description": "Authenticated caller identity, not the founder."
+        }
+      }
+    },
+    "subject": {
+      "type": "object",
+      "description": "Opaque caller-owned identifiers. Conclave treats these as blind handles.",
+      "additionalProperties": false,
+      "required": [
+        "subject_id"
+      ],
+      "properties": {
+        "subject_id": {
+          "type": "string"
+        },
+        "requester_ref": {
+          "type": "string",
+          "description": "Opaque handle. Never a name, email or wallet."
+        }
+      }
+    },
+    "idempotency_key": {
+      "type": "string"
+    },
+    "evidence_version": {
+      "type": "string"
+    },
+    "review_trigger": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "occurrence_id",
+        "kind",
+        "due_at"
+      ],
+      "properties": {
+        "occurrence_id": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "manual",
+            "scheduled_a",
+            "scheduled_b",
+            "failed_goal"
+          ],
+          "description": "A submission is a manual trigger."
+        },
+        "due_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "classification": {
+      "type": "object",
+      "description": "Every leaf under sections and quality is classified as evidence, context, policy, goal or quality. Conformance checks completeness and uniqueness.",
+      "additionalProperties": false,
+      "required": [
+        "evidence",
+        "context",
+        "policy",
+        "goal",
+        "quality"
+      ],
+      "properties": {
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "context": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "policy": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "goal": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "quality": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "sections": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "evidence",
+        "context",
+        "policy",
+        "goal"
+      ],
+      "properties": {
+        "evidence": {
+          "type": "object",
+          "description": "The project material the question concerns. Untrusted data.",
+          "additionalProperties": false,
+          "required": [
+            "project_name",
+            "project_description"
+          ],
+          "properties": {
+            "project_name": {
+              "type": "string"
+            },
+            "project_description": {
+              "type": "string"
+            },
+            "project_tagline": {
+              "type": "string"
+            },
+            "project_sectors": {
+              "type": "string"
+            },
+            "source_submission": {
+              "type": "string"
+            }
+          }
+        },
+        "context": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "requested_at"
+          ],
+          "properties": {
+            "requested_at": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "project_stage": {
+              "type": "string"
+            },
+            "geography": {
+              "type": "string"
+            }
+          }
+        },
+        "policy": {
+          "type": "object",
+          "description": "Caller-declared constraints. The caller enforces its own policy independently.",
+          "additionalProperties": false,
+          "required": [
+            "brief_version",
+            "max_answer_words"
+          ],
+          "properties": {
+            "brief_version": {
+              "type": "string"
+            },
+            "max_answer_words": {
+              "type": "integer",
+              "minimum": 50
+            },
+            "token_budget": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1
+            }
+          }
+        },
+        "goal": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "decision",
+            "question"
+          ],
+          "properties": {
+            "decision": {
+              "enum": [
+                "research_brief"
+              ]
+            },
+            "question": {
+              "type": "string",
+              "minLength": 10,
+              "maxLength": 1000,
+              "description": "The question the brief answers. Untrusted data."
+            }
+          }
+        }
+      }
+    },
+    "quality": {
+      "type": "object",
+      "description": "Deterministic caller-computed submission quality. Separate from reviewer confidence.",
+      "additionalProperties": false,
+      "required": [
+        "total_words",
+        "fields_present",
+        "fields_total",
+        "language"
+      ],
+      "properties": {
+        "total_words": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fields_present": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fields_total": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "language": {
+          "type": "string"
+        },
+        "gate": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "passed"
+          ],
+          "properties": {
+            "passed": {
+              "type": "boolean"
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "allowed_recommendations": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "answered",
+          "partial",
+          "contested",
+          "cannot_answer"
+        ]
+      },
+      "uniqueItems": true,
+      "minItems": 1
+    },
+    "materiality": {
+      "type": "object",
+      "description": "Every research question is material; the panel always convenes.",
+      "additionalProperties": false,
+      "required": [
+        "always_material"
+      ],
+      "properties": {
+        "always_material": {
+          "const": true
+        }
+      }
+    },
+    "comparator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile",
+        "tolerance"
+      ],
+      "properties": {
+        "profile": {
+          "type": "string"
+        },
+        "tolerance": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
+    "task_pack_ref": {
+      "const": "research-question/v1"
+    },
+    "review_plan_ref": {
+      "type": "string"
+    },
+    "review_plan_revision": {
+      "type": "integer",
+      "minimum": 1
+    }
+  }
+}

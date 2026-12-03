@@ -12,6 +12,7 @@ Packs today:
 
 - ``chimera`` — marketing ad-performance review (Hyperstructure Marketing).
 - ``cerberus`` — venture-submission assessment (VORAGO).
+- ``sphinx`` — a research brief answering one question about a project.
 
 A pack never learns about its caller. No consumer vocabulary crosses into the
 engine through this boundary.

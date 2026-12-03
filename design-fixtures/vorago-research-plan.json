@@ -1,0 +1,124 @@
+{
+ "_comment": "Conclave + sphinx (research brief), routed through Vercel AI Gateway. Revision 1 is the system test on free-tier models (Al, 2026-12-02: prove the system operates now; fund frontier models later): one provider family per seat so no seat reviews its own model's work. Prices are Vercel's listed prices on 2026-12-02 (USD per million tokens): openai/gpt-5-mini 0.25/2.00, google/gemini-2.5-flash 0.30/2.50, mistral/mistral-medium-3.5 1.50/7.50. Every per-call ceiling covers the conservative preflight (input characters x input price + max output tokens x output price). Seat C is a reasoning model because every call sends a reasoning effort.",
+ "plan_id": "rp_vorago_research",
+ "deployment_id": "dep_vorago_research",
+ "revisions": [
+  {
+   "revision": 1,
+   "effective_at": "2026-12-02T00:00:00Z",
+   "timezone": "America/Chicago",
+   "evidence_delivery": "caller_push",
+   "slots": {
+    "A": {
+     "cadence": "PT1H",
+     "provider": "vercel_gateway",
+     "model": "openai/gpt-5-mini",
+     "role_version": "research-researcher-a-v1",
+     "prompt_version": "research-brief-a-p1",
+     "schema_version": "research-brief-v1",
+     "provider_policy": {
+      "max_attempts": 2,
+      "timeout_seconds": 120,
+      "max_input_characters": 30000,
+      "max_output_tokens": 6000,
+      "max_cost_usd": 0.05,
+      "reasoning_effort": "medium",
+      "input_cost_per_million_usd": 0.25,
+      "output_cost_per_million_usd": 2.0,
+      "pricing_version": "vercel-gateway-list-2026-12-02"
+     },
+     "anchor_at": "2026-12-02T00:00:00Z",
+     "cross_review_role_version": "research-cross-researcher-a-v1",
+     "cross_review_prompt_version": "research-cross-review-a-p1",
+     "cross_review_schema_version": "research-cross-review-v1",
+     "cross_review_provider_policy": {
+      "max_attempts": 2,
+      "timeout_seconds": 120,
+      "max_input_characters": 60000,
+      "max_output_tokens": 8000,
+      "max_cost_usd": 0.05,
+      "reasoning_effort": "medium",
+      "input_cost_per_million_usd": 0.25,
+      "output_cost_per_million_usd": 2.0,
+      "pricing_version": "vercel-gateway-list-2026-12-02"
+     }
+    },
+    "B": {
+     "cadence": "PT1H",
+     "provider": "vercel_gateway",
+     "model": "google/gemini-2.5-flash",
+     "role_version": "research-auditor-b-v1",
+     "prompt_version": "research-brief-b-p1",
+     "schema_version": "research-brief-v1",
+     "provider_policy": {
+      "max_attempts": 2,
+      "timeout_seconds": 120,
+      "max_input_characters": 30000,
+      "max_output_tokens": 12000,
+      "max_cost_usd": 0.05,
+      "reasoning_effort": "medium",
+      "input_cost_per_million_usd": 0.3,
+      "output_cost_per_million_usd": 2.5,
+      "pricing_version": "vercel-gateway-list-2026-12-02"
+     },
+     "anchor_at": "2026-12-02T00:00:00Z",
+     "cross_review_role_version": "research-cross-auditor-b-v1",
+     "cross_review_prompt_version": "research-cross-review-b-p1",
+     "cross_review_schema_version": "research-cross-review-v1",
+     "cross_review_provider_policy": {
+      "max_attempts": 2,
+      "timeout_seconds": 120,
+      "max_input_characters": 60000,
+      "max_output_tokens": 12000,
+      "max_cost_usd": 0.06,
+      "reasoning_effort": "medium",
+      "input_cost_per_million_usd": 0.3,
+      "output_cost_per_million_usd": 2.5,
+      "pricing_version": "vercel-gateway-list-2026-12-02"
+     }
+    },
+    "C": {
+     "cadence": "event_only",
+     "provider": "vercel_gateway",
+     "model": "mistral/mistral-medium-3.5",
+     "role_version": "research-judge-c-blind-v1",
+     "prompt_version": "research-brief-c-p1",
+     "schema_version": "research-brief-v1",
+     "provider_policy": {
+      "max_attempts": 2,
+      "timeout_seconds": 120,
+      "max_input_characters": 30000,
+      "max_output_tokens": 8000,
+      "max_cost_usd": 0.12,
+      "reasoning_effort": "medium",
+      "input_cost_per_million_usd": 1.5,
+      "output_cost_per_million_usd": 7.5,
+      "pricing_version": "vercel-gateway-list-2026-12-02"
+     },
+     "judging_role_version": "research-judge-c-judge-v1",
+     "judging_prompt_version": "research-judgment-c-p1",
+     "judging_schema_version": "research-judgment-v1",
+     "judging_provider_policy": {
+      "max_attempts": 2,
+      "timeout_seconds": 120,
+      "max_input_characters": 90000,
+      "max_output_tokens": 12000,
+      "max_cost_usd": 0.25,
+      "reasoning_effort": "medium",
+      "input_cost_per_million_usd": 1.5,
+      "output_cost_per_million_usd": 7.5,
+      "pricing_version": "vercel-gateway-list-2026-12-02"
+     }
+    }
+   },
+   "panel_expansion": {
+    "invoke_b_on_request_material": true,
+    "invoke_b_on_recommendation_material": true,
+    "invoke_b_on_failed_goal": true,
+    "nonmaterial_audit_sample_rate": 0.0
+   },
+   "auto_resolve_enabled": false,
+   "cross_review_rounds": 1
+  }
+ ]
+}

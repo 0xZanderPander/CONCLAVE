@@ -1,0 +1,84 @@
+{
+  "contract_version": "research-question/v1",
+  "caller": {
+    "caller_id": "example-caller",
+    "auth_subject": "example-research-service"
+  },
+  "subject": {
+    "subject_id": "prj_night_kitchen",
+    "requester_ref": "operator_7f3a"
+  },
+  "idempotency_key": "example:prj_night_kitchen:rq1",
+  "evidence_version": "prj_night_kitchen:rq1",
+  "review_trigger": {
+    "occurrence_id": "occ_prj_night_kitchen_rq1",
+    "kind": "manual",
+    "due_at": "2026-12-02T18:00:00Z"
+  },
+  "classification": {
+    "evidence": [
+      "sections.evidence"
+    ],
+    "context": [
+      "sections.context"
+    ],
+    "policy": [
+      "sections.policy"
+    ],
+    "goal": [
+      "sections.goal"
+    ],
+    "quality": [
+      "quality"
+    ]
+  },
+  "sections": {
+    "evidence": {
+      "project_name": "Night Kitchen",
+      "project_tagline": "Certified commercial kitchen hours for street-food vendors, by the hour, overnight",
+      "project_description": "Night Kitchen rents certified commissary kitchens by the hour between 10pm and 6am, when restaurant kitchens sit idle. It handles scheduling, access control and the health-department paper trail; the host restaurant earns rent on dead hours. Vendors prepay blocks of hours; hosts are paid weekly.",
+      "project_sectors": "food service, marketplaces",
+      "source_submission": "Licensed street-food vendors in mid-size Texas cities need a certified commercial kitchen to prep legally, but commissary kitchens are rented by the month at prices built for restaurants. Two host kitchens signed letters of intent in Austin. Twelve vendors are on a waitlist from one weekend at a night market. No revenue yet."
+    },
+    "context": {
+      "requested_at": "2026-12-02T17:55:00Z",
+      "project_stage": "forming",
+      "geography": "Texas, US"
+    },
+    "policy": {
+      "brief_version": "research-brief/v1",
+      "max_answer_words": 300,
+      "token_budget": 60000
+    },
+    "goal": {
+      "decision": "research_brief",
+      "question": "Is hourly overnight commissary rental a real gap in Texas, or do existing commissaries and ghost kitchens already serve food-truck vendors this way?"
+    }
+  },
+  "quality": {
+    "total_words": 114,
+    "fields_present": 5,
+    "fields_total": 5,
+    "language": "en",
+    "gate": {
+      "passed": true,
+      "reason": null
+    }
+  },
+  "allowed_recommendations": [
+    "answered",
+    "partial",
+    "contested",
+    "cannot_answer"
+  ],
+  "materiality": {
+    "always_material": true
+  },
+  "comparator": {
+    "profile": "research-question/v1",
+    "tolerance": 0.25
+  },
+  "task_pack_ref": "research-question/v1",
+  "review_plan_ref": "rp_vorago_research",
+  "review_plan_revision": 1
+}

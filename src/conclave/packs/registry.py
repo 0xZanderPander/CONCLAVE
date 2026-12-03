@@ -66,5 +66,6 @@ class PackRegistry:
 def default_pack_registry() -> PackRegistry:
     from conclave.packs.cerberus import cerberus_pack
     from conclave.packs.chimera import chimera_pack
+    from conclave.packs.sphinx import sphinx_pack
 
-    return PackRegistry((chimera_pack(), cerberus_pack()), default_pack_id="chimera")
+    return PackRegistry((chimera_pack(), cerberus_pack(), sphinx_pack()), default_pack_id="chimera")

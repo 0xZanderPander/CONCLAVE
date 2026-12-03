@@ -1,6 +1,6 @@
 """Deterministic reviewer provider for fixture mode and process tests.
 
-Serves both packs. In fixture mode every provider name (``fixture``,
+Serves every pack. In fixture mode every provider name (``fixture``,
 ``deterministic``, ``openai``, ``anthropic``, ``google``) resolves to this
 provider so a plan revision bound to live providers can be exercised end to
 end at $0. Fixture mode is selected explicitly by
@@ -17,6 +17,12 @@ from conclave.packs.cerberus.models import (
     VentureScores,
 )
 from conclave.packs.claims import AssessmentClaim, PeerClaimReview
+from conclave.packs.sphinx import TASK_PACK_REF as SPHINX_TASK_PACK_REF
+from conclave.packs.sphinx.models import (
+    ResearchBrief,
+    ResearchCrossReviewResponse,
+    ResearchJudgment,
+)
 from conclave.reviewers.runtime import (
     Assessment,
     ProviderRegistryRuntime,
@@ -32,6 +38,8 @@ class DevelopmentReviewerProvider:
         task_pack_ref = call.task_pack_ref or call.snapshot.get("task_pack_ref")
         if task_pack_ref == CERBERUS_TASK_PACK_REF:
             return self._venture(call)
+        if task_pack_ref == SPHINX_TASK_PACK_REF:
+            return self._research(call)
         return self._marketing(call)
 
     # ------------------------------------------------------------------ chimera
@@ -161,6 +169,81 @@ class DevelopmentReviewerProvider:
                 assessment=self._venture_assessment(call),
             )
         return self._venture_assessment(call)
+
+    # ------------------------------------------------------------------- sphinx
+    @staticmethod
+    def _research_brief(call: ReviewCall) -> ResearchBrief:
+        return ResearchBrief(
+            category="partial",
+            summary=(
+                f"Fixture research brief from seat {call.slot.value} during {call.stage.value}: "
+                "the gap looks real locally, but nobody has sized it."
+            ),
+            claims=(
+                AssessmentClaim(
+                    claim_type="observation",
+                    statement="The project describes renting idle kitchens by the hour.",
+                    evidence_references=("sections.evidence.project_description",),
+                ),
+                AssessmentClaim(
+                    claim_type="inference",
+                    statement="Hourly commissary access is uncommon, from general knowledge.",
+                    evidence_references=("sections.goal.question",),
+                    alternative_explanations=("Local operators may offer it informally.",),
+                ),
+            ),
+            assumptions=("Vendors prep at night.",),
+            risks=("Health-department rules may differ by county.",),
+            open_questions=("How many vendors rent monthly today?",),
+            next_steps=("Call five commissaries and ask about hourly terms.",),
+            risk="medium",
+            confidence=0.6,
+            evidence_quality="weak",
+            missing_evidence=("A count of commissary operators offering hourly terms.",),
+        )
+
+    def _research(self, call: ReviewCall):
+        if call.stage.value == "judging":
+            available = [
+                claim.claim_id
+                for source in (
+                    [call.own_assessment.assessment] if call.own_assessment else []
+                )
+                + [item.response.assessment for item in call.cross_review_responses]
+                for claim in source.claims
+                if isinstance(claim, AssessmentClaim) and claim.claim_id
+            ]
+            return ResearchJudgment(
+                verdict="insufficient_evidence",
+                summary="Fixture judge: neither brief is decisively supported.",
+                resolution_assessment=self._research_brief(call).model_copy(
+                    update={"category": "cannot_answer"}
+                ),
+                confidence=0.5,
+                evidence_quality="weak",
+                unresolved_claim_ids=tuple(available),
+            )
+        if call.stage.value == "cross_review":
+            peer_ids = [
+                claim.claim_id
+                for peer in call.peer_assessments
+                for claim in peer.assessment.claims
+                if isinstance(claim, AssessmentClaim) and claim.claim_id
+            ]
+            return ResearchCrossReviewResponse(
+                disposition="affirm",
+                peer_claim_reviews=tuple(
+                    PeerClaimReview(
+                        claim_id=claim_id,
+                        position="accept",
+                        summary="Fixture cross review accepts the peer finding.",
+                        evidence_references=("sections.evidence.project_description",),
+                    )
+                    for claim_id in peer_ids
+                ),
+                assessment=self._research_brief(call),
+            )
+        return self._research_brief(call)
 
 
 class DevelopmentReviewerRuntime(ProviderRegistryRuntime):

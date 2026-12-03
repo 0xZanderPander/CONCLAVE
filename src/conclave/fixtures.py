@@ -38,8 +38,18 @@ def load_cerberus_plan_revisions() -> tuple[ReviewPlanRevision, ...]:
     return _load_plan_fixture("vorago-venture-plan.json")
 
 
+def load_sphinx_plan_revisions() -> tuple[ReviewPlanRevision, ...]:
+    """The VORAGO research-brief plan: Conclave + sphinx, one provider family per seat."""
+
+    return _load_plan_fixture("vorago-research-plan.json")
+
+
 def load_all_plan_revisions() -> tuple[ReviewPlanRevision, ...]:
-    return (*load_design_plan_revisions(), *load_cerberus_plan_revisions())
+    return (
+        *load_design_plan_revisions(),
+        *load_cerberus_plan_revisions(),
+        *load_sphinx_plan_revisions(),
+    )
 
 
 def load_request_fixture(name: str = "01-normal-healthy.json") -> dict[str, Any]:
