@@ -2,7 +2,14 @@ from datetime import datetime, timedelta
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from conclave.domain.enums import ReviewerSlot, ReviewerType, ReviewStage
 
@@ -11,6 +18,11 @@ class ProviderPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     max_attempts: int = Field(default=2, ge=1, le=5)
+    #: Optional ceiling on a reviewer call's provider attempts over the whole session, across
+    #: restarts and operator recoveries (``max_attempts`` bounds one run of the call). Enforced
+    #: through the durable provider call journal. Left out of the stored plan when unset, so
+    #: plans that do not use it keep their content hash.
+    max_lifetime_attempts: int | None = Field(default=None, ge=1, le=10)
     timeout_seconds: int = Field(default=90, ge=1, le=600)
     max_input_characters: int = Field(default=30_000, ge=1)
     max_output_tokens: int = Field(default=4_000, ge=1)
@@ -19,6 +31,13 @@ class ProviderPolicy(BaseModel):
     input_cost_per_million_usd: float = Field(default=2.50, ge=0)
     output_cost_per_million_usd: float = Field(default=15.00, ge=0)
     pricing_version: str = Field(default="openai-2026-07-27", min_length=1)
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_lifetime(self, handler):
+        data = handler(self)
+        if isinstance(data, dict) and data.get("max_lifetime_attempts") is None:
+            data.pop("max_lifetime_attempts", None)
+        return data
 
 
 class SlotSchedule(BaseModel):

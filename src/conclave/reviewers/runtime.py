@@ -341,8 +341,17 @@ class ProviderRegistryRuntime:
         # starts at (an operator recovery starts later). Held durably by the journal, so a crash
         # inside an attempt uses it up rather than granting it again.
         last_attempt = call.attempt_number + maximum_attempts - 1
+        lifetime = call.provider_policy.max_lifetime_attempts
+        if lifetime is not None:
+            # A ceiling over the whole session: a recovery opens no new window past it.
+            last_attempt = min(last_attempt, lifetime)
         attempts_used = 0
         while True:
+            if attempt > last_attempt:
+                raise ReviewerProviderExhaustedError(
+                    f"reviewer provider {call.provider!r} has no provider attempts left",
+                    tuple(attempts),
+                )
             attempt_call = call.model_copy(update={"attempt_number": attempt})
             if self._attempt_guard is not None:
                 self._attempt_guard.before_provider_attempt(attempt_call)

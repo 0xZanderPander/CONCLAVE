@@ -60,12 +60,16 @@ outbox; a feedback-to-reviewer-evaluation loop.
 configurations. Everything domain-shaped lives in a pack under
 `src/conclave/packs/` behind `ReviewPack` (`packs/base.py`): reviewer output
 models, comparator, materiality, vocabulary, seat prompts, provider contract
-table, request and result contracts. Two packs exist:
+table, request and result contracts. Three packs exist:
 
 - `chimera` — marketing ad-performance review (Hyperstructure Marketing). The
   pre-B2 engine code, moved, not rewritten.
 - `cerberus` — venture-submission assessment (VORAGO). Input
   `venture-submission/v1`, output `venture-verdict/v1`.
+- `sphinx` — a research brief answering one question about a project. Input
+  `research-question/v1`, output `research-brief/v1`. Seats work from the
+  supplied material and their own knowledge (no browsing, no tools) and must
+  mark which is which.
 
 A pack never learns who calls it. Adding a consumer means adding a pack, never
 editing the engine for that consumer.
