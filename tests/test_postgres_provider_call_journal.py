@@ -13,7 +13,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 from uuid import uuid4
 
 import pytest
@@ -257,4 +257,70 @@ def test_postgres_a_populated_journal_is_never_dropped() -> None:
     finally:
         if _journal_exists(engine):
             _clean(engine, plan_id, session_id)
+        engine.dispose()
+
+
+def _fail_cross_review(engine, session_id: str) -> None:
+    """Put the review where a cross-review call failed with attempts left: recoverable."""
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "insert into reviewer_invocations (invocation_id, session_id, reviewer_slot, "
+                "reviewer_type, stage, round, snapshot_hash, prompt_version, schema_version, "
+                "status, attempt_count, created_at) values (:i, :s, 'A', 'primary', "
+                "'cross_review', 2, :h, 'p', 's', 'failed', 1, now())"
+            ),
+            {"i": f"inv_{session_id}", "s": session_id, "h": "sha256:" + "0" * 64},
+        )
+        connection.execute(
+            text(
+                "update review_sessions set current_state = 'cross_review_failed' "
+                "where session_id = :s"
+            ),
+            {"s": session_id},
+        )
+
+
+@pytest.mark.skipif(not POSTGRES_TEST_URL, reason="CONCLAVE_TEST_DATABASE_URL is required")
+def test_postgres_a_closure_read_and_a_recovery_never_interleave(monkeypatch) -> None:
+    """The closure reader has loaded the failed state; a recovery must wait for it to finish
+    rather than commit between its reads (which made it see no failed invocation and report a
+    recovering review closed)."""
+    assert POSTGRES_TEST_URL is not None
+    engine = create_engine(POSTGRES_TEST_URL, pool_pre_ping=True)
+    repository = LedgerRepository(sessionmaker(engine, expire_on_commit=False, class_=Session))
+    plan_id, session_id = _session(repository, uuid4().hex[:12])
+    loaded, proceed = Event(), Event()
+    original = LedgerRepository._calls_closed
+
+    def paused(self, db, session):
+        loaded.set()
+        assert proceed.wait(timeout=30)
+        return original(self, db, session)
+
+    monkeypatch.setattr(LedgerRepository, "_calls_closed", paused)
+    try:
+        _fail_cross_review(engine, session_id)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            reader = executor.submit(repository.provider_calls_closed, session_id)
+            try:
+                assert loaded.wait(timeout=20)
+                recovery = executor.submit(
+                    repository.recover_cross_review,
+                    session_id=session_id,
+                    operator_id="operator_test",
+                    reason="Provider access restored.",
+                    recovered_at=datetime.now(UTC),
+                )
+                _until_waiting_on_a_lock(engine, engine.url.database)
+            finally:  # release the reader whatever happened, or cleanup would wait forever
+                proceed.set()
+            assert reader.result(timeout=20) is False      # recoverable: open
+            recovery.result(timeout=20)
+        monkeypatch.setattr(LedgerRepository, "_calls_closed", original)
+        assert repository.get_session(session_id).current_state == "cross_review"
+        assert repository.provider_calls_closed(session_id) is False
+    finally:
+        proceed.set()
+        _clean(engine, plan_id, session_id)
         engine.dispose()

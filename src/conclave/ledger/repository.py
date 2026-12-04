@@ -1336,9 +1336,18 @@ class LedgerRepository:
 
     def provider_calls_closed(self, session_id: str) -> bool:
         """Whether the review will make no more provider calls: its state says so, or it is
-        stopped in a failed cross review that no recovery can resume (below)."""
-        with self._sessions() as db:
-            session = db.get(ReviewSessionRecord, session_id)
+        stopped in a failed cross review that no recovery can resume (below).
+
+        Read under a share lock on the session row, which every state change, recovery and
+        journal start takes exclusively: the state and the invocations and attempts it depends
+        on are read with nothing committing in between. Closure is final, so once this says
+        closed, no provider call is journaled afterwards."""
+        with self._sessions.begin() as db:
+            session = db.scalar(
+                select(ReviewSessionRecord)
+                .where(ReviewSessionRecord.session_id == session_id)
+                .with_for_update(read=True)
+            )
             if session is None:
                 raise LookupError(f"unknown review session {session_id!r}")
             return self._calls_closed(db, session)
