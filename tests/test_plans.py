@@ -110,6 +110,9 @@ _SEEDED_PLAN_HASHES = {
     ("rp_vorago_venture", 3): (
         "sha256:7945df817f63e139fcfdff861175c3409d874e19e4d6f02d042e340fab21ad32"
     ),
+    ("rp_vorago_research", 1): (
+        "sha256:90c4d03f98d6bf42b4d4411d7d2b0f9577f9e7abe057b456b131e67e350116de"
+    ),
     ("rp_vorago_venture", 4): (
         "sha256:0e6d070faf328cfee130f62bebb3ca599fdd795c34de1dd8346b3cb0dc78779b"
     ),
@@ -136,7 +139,24 @@ def test_the_research_plan_caps_every_call_at_two_attempts_for_life() -> None:
     from conclave.domain.enums import ReviewStage
     from conclave.fixtures import load_sphinx_plan_revisions
 
-    (revision,) = load_sphinx_plan_revisions()
-    for schedule in revision.slots.values():
-        for stage in ReviewStage:
-            assert schedule.provider_policy_for_stage(stage).max_lifetime_attempts == 2
+    revisions = load_sphinx_plan_revisions()
+    assert [revision.revision for revision in revisions] == [1, 2]
+    for revision in revisions:
+        for schedule in revision.slots.values():
+            for stage in ReviewStage:
+                assert schedule.provider_policy_for_stage(stage).max_lifetime_attempts == 2
+
+
+def test_research_plan_revision_2_is_revision_1_with_the_p2_prompts() -> None:
+    from conclave.fixtures import load_sphinx_plan_revisions
+
+    first, second = load_sphinx_plan_revisions()
+    one = first.model_dump(mode="json")
+    two = second.model_dump(mode="json")
+    for name, slot in one["slots"].items():
+        for key, value in list(slot.items()):
+            if key.endswith("prompt_version") and value is not None:
+                slot[key] = value.replace("-p1", "-p2")
+        slot["anchor_at"] = two["slots"][name]["anchor_at"]
+    one["revision"], one["effective_at"] = two["revision"], two["effective_at"]
+    assert one == two          # same models, prices, limits and lifetime caps

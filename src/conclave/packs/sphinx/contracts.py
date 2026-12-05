@@ -39,7 +39,7 @@ CONTRACTS: dict[tuple[ReviewerSlot, ReviewStage, str], ProviderContract] = {
         ASSESSMENT_SCHEMA,
         RESEARCHER_A_INSTRUCTIONS,
         ResearchBriefProviderOutput,
-        "conclave_research_brief_v1",
+        "conclave_research_brief_v2",
     ),
     (ReviewerSlot.B, ReviewStage.INDEPENDENT, ASSESSMENT_SCHEMA): ProviderContract(
         AUDITOR_B_ROLE_VERSION,
@@ -47,7 +47,7 @@ CONTRACTS: dict[tuple[ReviewerSlot, ReviewStage, str], ProviderContract] = {
         ASSESSMENT_SCHEMA,
         AUDITOR_B_INSTRUCTIONS,
         ResearchBriefProviderOutput,
-        "conclave_research_brief_v1",
+        "conclave_research_brief_v2",
     ),
     (ReviewerSlot.A, ReviewStage.CROSS_REVIEW, CROSS_REVIEW_SCHEMA): ProviderContract(
         RESEARCHER_A_CROSS_ROLE_VERSION,
@@ -55,7 +55,7 @@ CONTRACTS: dict[tuple[ReviewerSlot, ReviewStage, str], ProviderContract] = {
         CROSS_REVIEW_SCHEMA,
         RESEARCHER_A_CROSS_INSTRUCTIONS,
         ResearchCrossReviewProviderOutput,
-        "conclave_research_cross_review_v1",
+        "conclave_research_cross_review_v2",
     ),
     (ReviewerSlot.B, ReviewStage.CROSS_REVIEW, CROSS_REVIEW_SCHEMA): ProviderContract(
         AUDITOR_B_CROSS_ROLE_VERSION,
@@ -63,7 +63,7 @@ CONTRACTS: dict[tuple[ReviewerSlot, ReviewStage, str], ProviderContract] = {
         CROSS_REVIEW_SCHEMA,
         AUDITOR_B_CROSS_INSTRUCTIONS,
         ResearchCrossReviewProviderOutput,
-        "conclave_research_cross_review_v1",
+        "conclave_research_cross_review_v2",
     ),
     (ReviewerSlot.C, ReviewStage.INDEPENDENT, ASSESSMENT_SCHEMA): ProviderContract(
         JUDGE_C_BLIND_ROLE_VERSION,
@@ -71,7 +71,7 @@ CONTRACTS: dict[tuple[ReviewerSlot, ReviewStage, str], ProviderContract] = {
         ASSESSMENT_SCHEMA,
         JUDGE_C_BLIND_INSTRUCTIONS,
         ResearchBriefProviderOutput,
-        "conclave_research_brief_v1",
+        "conclave_research_brief_v2",
     ),
     (ReviewerSlot.C, ReviewStage.JUDGING, JUDGMENT_SCHEMA): ProviderContract(
         JUDGE_C_JUDGE_ROLE_VERSION,
@@ -79,6 +79,6 @@ CONTRACTS: dict[tuple[ReviewerSlot, ReviewStage, str], ProviderContract] = {
         JUDGMENT_SCHEMA,
         JUDGE_C_JUDGE_INSTRUCTIONS,
         ResearchJudgmentProviderOutput,
-        "conclave_research_judgment_v1",
+        "conclave_research_judgment_v2",
     ),
 }

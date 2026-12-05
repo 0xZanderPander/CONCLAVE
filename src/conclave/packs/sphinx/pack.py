@@ -37,6 +37,7 @@ from conclave.packs.sphinx.models import (
     ResearchBrief,
     ResearchCrossReviewResponse,
     ResearchJudgment,
+    internal_payload,
 )
 
 CONTRACTS_ROOT = Path(__file__).resolve().parent / "contracts"
@@ -99,6 +100,17 @@ class SphinxPack(ReviewPack):
         if stage == ReviewStage.CROSS_REVIEW:
             return "cross_review"
         return "assessment"
+
+    def parse_output(
+        self,
+        stage: ReviewStage,
+        schema_version: str,
+        payload: Any,
+    ) -> BaseModel:
+        # Providers write findings in one list per kind (models.ResearchBriefProviderOutput);
+        # the stored brief keeps them as typed claims.
+        kind = self.output_kind(stage, schema_version)
+        return super().parse_output(stage, schema_version, internal_payload(kind, payload))
 
     def assigns_claim_ids(self, schema_version: str) -> bool:
         return schema_version in {ASSESSMENT_SCHEMA, CROSS_REVIEW_SCHEMA, JUDGMENT_SCHEMA}
