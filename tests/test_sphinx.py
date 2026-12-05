@@ -1,5 +1,6 @@
 """Sphinx: a research brief answering one question, through the generalized engine."""
 
+import json
 from copy import deepcopy
 from datetime import UTC, datetime
 
@@ -526,3 +527,247 @@ def test_the_plan_pins_the_approved_contracts_and_covers_every_preflight() -> No
             assert preflight <= policy.max_cost_usd, (slot, stage)
     assert len(families) == 3  # no seat reviews its own model family's work
     assert len(CONTRACTS) == 6
+
+
+# ------------------------------------------------------------- provider findings lists (p2)
+
+
+def _provider_brief(*, alternatives: bool = True, stance: str = "partial") -> dict:
+    return {
+        "category": stance,
+        "summary": "Partly: some commissaries rent by the hour, few overnight.",
+        "observations": [
+            {
+                "statement": "The project rents kitchens by the hour overnight.",
+                "evidence_references": ["sections.evidence.project_description"],
+            }
+        ],
+        "inferences": [
+            {
+                "statement": "Overnight demand from trucks is probably thin outside big cities.",
+                "evidence_references": ["sections.goal.question"],
+                "alternative_explanations": (
+                    ["Late-night food scenes may sustain it."] if alternatives else []
+                ),
+            }
+        ],
+        "uncertainties": [
+            {
+                "statement": "Local health codes on shared kitchens are unknown here.",
+                "evidence_references": ["sections.goal.question"],
+                "alternative_explanations": [],
+            }
+        ],
+        "assumptions": ["Trucks need a licensed commissary."],
+        "risks": ["Commissaries may undercut on price."],
+        "open_questions": ["How many trucks operate locally?"],
+        "next_steps": ["Call three commissaries."],
+        "risk": "medium",
+        "confidence": 0.5,
+        "evidence_quality": "weak",
+        "missing_evidence": [],
+    }
+
+
+def test_providers_write_findings_by_kind_and_the_schema_holds_an_inference_to_alternatives():
+    from conclave.packs.sphinx.contracts import CONTRACTS
+    from conclave.reviewers.openai import _strict_output_schema
+
+    def property_names(value: object) -> set[str]:
+        if isinstance(value, list):
+            return set().union(*(property_names(item) for item in value))
+        if not isinstance(value, dict):
+            return set()
+        properties = value.get("properties")
+        own = set(properties) if isinstance(properties, dict) else set()
+        return own.union(*(property_names(item) for item in value.values()))
+
+    for contract in CONTRACTS.values():
+        assert contract.format_name.endswith("_v2")
+        assert contract.prompt_version.endswith("-p2")
+        schema = _strict_output_schema(contract.output_model.model_json_schema())
+        assert not property_names(schema) & {"claims", "claim_type"}   # typed by their list
+    schema = _strict_output_schema(
+        CONTRACTS[(ReviewerSlot.A, ReviewStage.INDEPENDENT, "research-brief-v1")]
+        .output_model.model_json_schema()
+    )
+    defs = schema["$defs"]
+    inference = defs["ResearchInference"]
+    assert inference["required"] == ["statement", "evidence_references", "alternative_explanations"]
+    assert inference["properties"]["alternative_explanations"]["minItems"] == 1
+    assert defs["ResearchObservation"]["properties"]["evidence_references"]["minItems"] == 1
+    assert "alternative_explanations" not in defs["ResearchObservation"]["properties"]
+    assert set(schema["required"]) >= {"observations", "inferences", "uncertainties"}
+
+
+def test_a_provider_brief_becomes_typed_claims_and_a_stored_brief_passes_through():
+    pack = sphinx_pack()
+    brief = pack.parse_output(ReviewStage.INDEPENDENT, "research-brief-v1", _provider_brief())
+    assert isinstance(brief, ResearchBrief)
+    assert [(claim.claim_type, claim.statement[:20]) for claim in brief.claims] == [
+        ("observation", "The project rents ki"),
+        ("inference", "Overnight demand fro"),
+        ("uncertainty", "Local health codes o"),
+    ]
+    assert brief.claims[1].alternative_explanations == ("Late-night food scenes may sustain it.",)
+    stored = brief.model_dump(mode="json")
+    assert pack.parse_output(ReviewStage.INDEPENDENT, "research-brief-v1", stored) == brief
+    with pytest.raises(ValueError, match="alternative_explanations"):
+        pack.parse_output(
+            ReviewStage.INDEPENDENT, "research-brief-v1", _provider_brief(alternatives=False)
+        )
+    judgment = pack.parse_output(ReviewStage.JUDGING, "research-judgment-v1", {
+        "verdict": "synthesize", "summary": "A blend.", "selected_slot": None,
+        "resolution_assessment": _provider_brief(), "confidence": 0.5,
+        "evidence_quality": "weak", "supporting_claim_ids": [], "rejected_claim_ids": [],
+        "unresolved_claim_ids": [],
+    })
+    assert [claim.claim_type for claim in judgment.resolution_assessment.claims] == [
+        "observation", "inference", "uncertainty"
+    ]
+    with pytest.raises(ValueError):  # one shape or the other, never both
+        pack.parse_output(
+            ReviewStage.INDEPENDENT,
+            "research-brief-v1",
+            {**_provider_brief(), "claims": stored["claims"]},
+        )
+
+
+def _gateway_panel_handler(seen: list[dict]):
+    """A stand-in Vercel Gateway answering every research call in the provider shape."""
+
+    import httpx
+
+    def answer(output: dict) -> httpx.Response:
+        return httpx.Response(200, headers={"x-request-id": "req_gw"}, json={
+            "id": f"gen_{len(seen):04d}",
+            "status": "completed",
+            "output": [{"type": "message",
+                        "content": [{"type": "output_text", "text": json.dumps(output)}]}],
+            "usage": {"input_tokens": 1000, "output_tokens": 500, "total_tokens": 1500,
+                      "input_tokens_details": {"cached_tokens": 0},
+                      "output_tokens_details": {"reasoning_tokens": 0}},
+        })
+
+    def handler(request):
+        payload = json.loads(request.content)
+        seen.append(payload)
+        name = payload["text"]["format"]["name"]
+        context = json.loads(payload["input"])
+        if name == "conclave_research_brief_v2":
+            return answer(_provider_brief())
+        if name == "conclave_research_cross_review_v2":
+            peer = context["peer_assessments"][0]["assessment"]
+            return answer({
+                "disposition": "affirm",
+                "peer_claim_reviews": [
+                    {"claim_id": claim["claim_id"], "position": "accept",
+                     "summary": "Consistent with the material.",
+                     "evidence_references": ["sections.goal.question"]}
+                    for claim in peer["claims"]
+                ],
+                "assessment": _provider_brief(),
+            })
+        ids = [claim["claim_id"] for claim in context["own_assessment"]["assessment"]["claims"]]
+        for item in context["cross_review_responses"]:
+            ids += [claim["claim_id"] for claim in item["response"]["assessment"]["claims"]]
+        return answer({
+            "verdict": "select_a", "selected_slot": "A",
+            "summary": "A's brief is best supported.",
+            "resolution_assessment": None, "confidence": 0.6, "evidence_quality": "weak",
+            "supporting_claim_ids": ids[:1], "rejected_claim_ids": [],
+            "unresolved_claim_ids": ids[1:],
+        })
+
+    return handler
+
+
+def test_the_research_plan_runs_end_to_end_through_the_gateway_adapter() -> None:
+    import httpx
+
+    from conclave.reviewers.runtime import ProviderRegistryRuntime
+    from conclave.reviewers.vercel_gateway import VercelGatewayProvider
+
+    engine, repository = _repository_with_plan()
+    try:
+        accepted = ReviewIntakeService(repository).accept(load_request_fixture())
+        seen: list[dict] = []
+        provider = VercelGatewayProvider(
+            api_key="gw-key",
+            client=httpx.Client(transport=httpx.MockTransport(_gateway_panel_handler(seen))),
+        )
+        runtime = ProviderRegistryRuntime({"vercel_gateway": provider}, max_attempts=2)
+        state = ReviewOrchestrator(repository, runtime).run(accepted.session_id, now=_NOW)
+        assert state == ReviewState.RESULT_RETURNED
+        assert [call["model"] for call in seen] == [
+            "openai/gpt-5-mini", "google/gemini-2.5-flash", "openai/gpt-5-mini",
+            "google/gemini-2.5-flash", "mistral/mistral-medium-3.5",
+            "mistral/mistral-medium-3.5",
+        ]
+        assert all(call["text"]["format"]["strict"] is True for call in seen)
+        document = repository.get_result(accepted.session_id).document
+        assert document["claim_types"] == ["observation", "inference", "uncertainty"]
+        assert document["claims"][1]["alternative_explanations"] == [
+            "Late-night food scenes may sustain it."
+        ]
+        sphinx_pack().validate_result(document, load_request_fixture())
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_a_reviewer_output_that_breaks_a_rule_stops_the_review_with_409_not_500() -> None:
+    engine = create_test_engine()
+    a = _brief("partial", summary="Partly served.")
+    b = _brief(  # an "observation" that cites none of the supplied material
+        "partial",
+        summary="Partly served.",
+        claims=(_finding("Commissaries rent by the month.", path="sections.goal.question"),),
+    )
+    app = create_app(
+        settings=Settings(database_url="sqlite+pysqlite://"),
+        engine=engine,
+        seed_design_fixtures=True,
+        reviewer_runtime=_PanelRuntime(a, b, "select_a", "A."),
+    )
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            created = await client.post("/reviews", json=load_request_fixture())
+            session_id = created.json()["review_session_id"]
+            stopped = await client.post(f"/reviews/{session_id}/run-auto")
+            session = await client.get(f"/reviews/{session_id}")
+            calls = await client.get(f"/reviews/{session_id}/provider-calls")
+        assert stopped.status_code == 409, stopped.text
+        assert "reviewer_b_failed" in stopped.json()["detail"]
+        assert "cites none of the supplied material" in stopped.json()["detail"]
+        assert session.json()["state"] == "reviewer_b_failed"
+        assert calls.json()["calls_closed"] is True
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_an_error_that_does_not_stop_the_review_is_not_reported_as_stopped() -> None:
+    engine = create_test_engine()
+    app = create_app(
+        settings=Settings(database_url="sqlite+pysqlite://"),
+        engine=engine,
+        seed_design_fixtures=True,
+    )
+
+    def broken(session_id, now=None):
+        raise ValueError("a bug outside any reviewer")
+
+    app.state.orchestrator.run = broken
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
+        ) as client:
+            created = await client.post("/reviews", json=load_request_fixture())
+            session_id = created.json()["review_session_id"]
+            response = await client.post(f"/reviews/{session_id}/run-auto")
+            session = await client.get(f"/reviews/{session_id}")
+        assert response.status_code == 500                  # still a server error, as it was
+        assert session.json()["state"] not in {"reviewer_a_failed", "reviewer_b_failed"}
+    finally:
+        engine.dispose()
