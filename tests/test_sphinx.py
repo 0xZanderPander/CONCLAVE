@@ -746,6 +746,55 @@ async def test_a_reviewer_output_that_breaks_a_rule_stops_the_review_with_409_no
         engine.dispose()
 
 
+class _FailingA:
+    """Reviewer A's call fails with ``error``; nothing else is called."""
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
+    def review(self, call):
+        raise self.error
+
+
+def _exhausted() -> Exception:
+    from conclave.reviewers.runtime import ReviewerProviderExhaustedError
+
+    return ReviewerProviderExhaustedError("reviewer provider 'vercel_gateway' failed", ())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("endpoint", ["run", "run-auto"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(lambda: KeyError("reviewer lookup"), id="lookup-error"),
+        pytest.param(lambda: RuntimeError("reviewer runtime"), id="runtime-error"),
+        pytest.param(_exhausted, id="gateway-exhausted"),
+        pytest.param(lambda: TypeError("reviewer output"), id="other-error"),
+    ],
+)
+async def test_every_reviewer_failure_is_a_stopped_review_on_both_endpoints(endpoint, error):
+    engine = create_test_engine()
+    app = create_app(
+        settings=Settings(database_url="sqlite+pysqlite://"),
+        engine=engine,
+        seed_design_fixtures=True,
+        reviewer_runtime=_FailingA(error()),
+    )
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            created = await client.post("/reviews", json=load_request_fixture())
+            session_id = created.json()["review_session_id"]
+            body = {"path": "a_only"} if endpoint == "run" else None
+            stopped = await client.post(f"/reviews/{session_id}/{endpoint}", json=body)
+            unknown = await client.post(f"/reviews/rs_{'0' * 24}/{endpoint}", json=body)
+        assert stopped.status_code == 409, stopped.text
+        assert stopped.json()["detail"].startswith("the review stopped in reviewer_a_failed: ")
+        assert unknown.status_code == 404                    # no session: still not found
+    finally:
+        engine.dispose()
+
+
 @pytest.mark.anyio
 async def test_an_error_that_does_not_stop_the_review_is_not_reported_as_stopped() -> None:
     engine = create_test_engine()

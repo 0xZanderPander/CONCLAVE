@@ -235,15 +235,16 @@ def create_app(
         authorize_session(principal, session_id)
         try:
             state = orchestrator.run_fixture_path(session_id, request.path)
-        except LookupError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except RuntimeError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
+            # A stopped review is classified first, whatever the error's type.
             stopped = stopped_review(session_id, exc)
-            if stopped is None:
-                raise
-            raise stopped from exc
+            if stopped is not None:
+                raise stopped from exc
+            if isinstance(exc, LookupError):
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            if isinstance(exc, RuntimeError):
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            raise
         return {"review_session_id": session_id, "state": state.value}
 
     @app.post("/reviews/{session_id}/run-auto")
@@ -254,15 +255,16 @@ def create_app(
         authorize_session(principal, session_id)
         try:
             state = orchestrator.run(session_id)
-        except LookupError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except RuntimeError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
+            # A stopped review is classified first, whatever the error's type.
             stopped = stopped_review(session_id, exc)
-            if stopped is None:
-                raise
-            raise stopped from exc
+            if stopped is not None:
+                raise stopped from exc
+            if isinstance(exc, LookupError):
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            if isinstance(exc, RuntimeError):
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            raise
         return {"review_session_id": session_id, "state": state.value}
 
     @app.get("/reviews/{session_id}/provider-calls")
