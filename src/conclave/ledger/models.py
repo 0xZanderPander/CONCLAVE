@@ -14,6 +14,7 @@ from sqlalchemy import (
     Integer,
     Numeric,
     String,
+    Text,
     UniqueConstraint,
     event,
     inspect,
@@ -350,6 +351,40 @@ class ProviderCallRecord(Base):
     http_status: Mapped[int | None] = mapped_column(Integer)
     request_sent: Mapped[bool | None] = mapped_column(Boolean)
     error_type: Mapped[str | None] = mapped_column(String(100))
+
+
+class RejectedOutputRecord(Base):
+    """A reviewer output Conclave refused -- it did not parse into the pack's shape, or broke one
+    of the pack's rules -- kept with why, so a failed review can be diagnosed. ``retried`` says
+    whether Conclave asked the provider once more for that call. Operator-side only."""
+
+    __tablename__ = "rejected_outputs"
+    __table_args__ = (
+        UniqueConstraint(
+            "session_id",
+            "slot",
+            "stage",
+            "round",
+            "attempt_number",
+            name="uq_rejected_output",
+        ),
+    )
+
+    rejection_id: Mapped[str] = mapped_column(String(160), primary_key=True)
+    session_id: Mapped[str] = mapped_column(
+        ForeignKey("review_sessions.session_id"), nullable=False, index=True
+    )
+    invocation_id: Mapped[str] = mapped_column(
+        ForeignKey("reviewer_invocations.invocation_id"), nullable=False
+    )
+    slot: Mapped[str] = mapped_column(String(10), nullable=False)
+    stage: Mapped[str] = mapped_column(String(60), nullable=False)
+    round: Mapped[int] = mapped_column(Integer, nullable=False)
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    output: Mapped[Any | None] = mapped_column(JSON)
+    retried: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class ReviewResultRecord(Base):

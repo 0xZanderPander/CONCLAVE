@@ -832,3 +832,37 @@ def test_a_failed_cross_review_recovery_cannot_resume_is_closed() -> None:
             )
     finally:
         engine.dispose()
+
+
+class GarbageFromAProvider:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def invoke(self, call: ReviewCall):
+        self.calls += 1
+        return {"not": "an assessment"}
+
+
+def test_a_pack_that_does_not_opt_in_keeps_a_refused_answer_but_never_asks_again() -> None:
+    engine = create_test_engine()
+    repository = create_test_repository(engine)
+    try:
+        for revision in load_design_plan_revisions():
+            slots = {
+                slot: schedule.model_copy(update={"provider": "garbage"})
+                for slot, schedule in revision.slots.items()
+            }
+            repository.add_plan_revision(revision.model_copy(update={"slots": slots}))
+        accepted = ReviewIntakeService(repository).accept(
+            load_request_fixture("04-surviving-reviewer-conflict.json")
+        )
+        provider = GarbageFromAProvider()
+        runtime = ProviderRegistryRuntime({"garbage": provider}, max_attempts=2)
+        with pytest.raises(ReviewerProviderExhaustedError, match="invalid output"):
+            ReviewOrchestrator(repository, runtime).run(accepted.session_id, now=datetime.now(UTC))
+        assert provider.calls == 1                         # cerberus does not retry refusals
+        [kept] = repository.list_rejected_outputs(accepted.session_id)
+        assert (kept.slot, kept.attempt_number, kept.retried) == ("A", 1, False)
+        assert kept.output == {"not": "an assessment"}
+    finally:
+        engine.dispose()

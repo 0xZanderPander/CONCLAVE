@@ -90,6 +90,10 @@ def _clean(engine, plan_id: str, session_id: str) -> None:
             ),
             values,
         )
+        if connection.scalar(text("select to_regclass('public.rejected_outputs')")) is not None:
+            connection.execute(
+                text("delete from rejected_outputs where session_id = :s"), {"s": session_id}
+            )
         for table_name in ("provider_calls", "reviewer_invocations", "request_snapshots"):
             connection.execute(
                 text(f"delete from {table_name} where session_id = :s"), {"s": session_id}
@@ -322,5 +326,46 @@ def test_postgres_a_closure_read_and_a_recovery_never_interleave(monkeypatch) ->
         assert repository.provider_calls_closed(session_id) is False
     finally:
         proceed.set()
+        _clean(engine, plan_id, session_id)
+        engine.dispose()
+
+
+def _table_exists(engine, name: str) -> bool:
+    with engine.connect() as connection:
+        return connection.scalar(text(f"select to_regclass('public.{name}')")) is not None
+
+
+@pytest.mark.skipif(
+    not MIGRATION_TEST_URL, reason="CONCLAVE_MIGRATION_TEST_DATABASE_URL (disposable) is required"
+)
+def test_postgres_kept_rejected_outputs_are_never_dropped() -> None:
+    assert MIGRATION_TEST_URL is not None
+    assert _alembic("upgrade", "head").returncode == 0
+    engine = create_engine(MIGRATION_TEST_URL, pool_pre_ping=True)
+    repository = LedgerRepository(sessionmaker(engine, expire_on_commit=False, class_=Session))
+    plan_id, session_id = _session(repository, uuid4().hex[:12])
+    try:
+        _fail_cross_review(engine, session_id)
+        repository.record_rejected_output(
+            invocation_id=f"inv_{session_id}",
+            attempt_number=1,
+            reason="finding is an inference and must say how else it could be",
+            output={"summary": "kept for diagnosis"},
+            retried=True,
+            recorded_at=datetime.now(UTC),
+        )
+        refused = _alembic("downgrade", "20261202_0012")
+        assert refused.returncode != 0
+        assert "CONCLAVE-DOWNGRADE-REFUSED revision=20261206_0013" in refused.stderr
+        [kept] = repository.list_rejected_outputs(session_id)
+        assert kept.output == {"summary": "kept for diagnosis"} and kept.retried
+
+        with engine.begin() as connection:
+            connection.execute(text("delete from rejected_outputs"))
+        assert _alembic("downgrade", "20261202_0012").returncode == 0
+        assert not _table_exists(engine, "rejected_outputs")
+        assert _alembic("upgrade", "head").returncode == 0
+        assert _table_exists(engine, "rejected_outputs")
+    finally:
         _clean(engine, plan_id, session_id)
         engine.dispose()

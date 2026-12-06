@@ -120,6 +120,15 @@ class OpenAIResponsesProvider:
             ],
             "comparison_history": list(call.comparison_history),
         }
+        if call.rejected_answer_reason is not None:
+            # Only on a second try; a first try's input is unchanged.
+            context["previous_answer_refused"] = {
+                "reason": call.rejected_answer_reason,
+                "instruction": (
+                    "Your previous answer to this request was refused for the reason above. "
+                    "Return one complete corrected answer in the same format."
+                ),
+            }
         input_text = json.dumps(context, sort_keys=True, separators=(",", ":"))
         total_input_characters = len(instructions) + len(input_text)
         policy = call.provider_policy

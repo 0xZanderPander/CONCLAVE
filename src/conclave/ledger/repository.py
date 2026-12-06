@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+from pydantic import BaseModel
 from sqlalchemy import Engine, exists, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -32,6 +33,7 @@ from conclave.ledger.models import (
     EventStreamRecord,
     EventSubscriptionRecord,
     ProviderCallRecord,
+    RejectedOutputRecord,
     RequestSnapshotRecord,
     ReviewerEvaluationCandidateRecord,
     ReviewerInvocationRecord,
@@ -1128,6 +1130,65 @@ class LedgerRepository:
                     .order_by(
                         ProviderCallRecord.started_at,
                         ProviderCallRecord.call_id,
+                    )
+                )
+            )
+
+    def record_rejected_output(
+        self,
+        *,
+        invocation_id: str,
+        attempt_number: int,
+        reason: str,
+        output: Any,
+        retried: bool,
+        recorded_at: datetime,
+    ) -> RejectedOutputRecord:
+        """Keep a refused reviewer output with why. Idempotent per attempt: a second record for
+        the same attempt returns the first."""
+        if isinstance(output, BaseModel):
+            output = output.model_dump(mode="json")
+        try:
+            json.dumps(output)
+        except (TypeError, ValueError):
+            output = repr(output)
+        with self._sessions.begin() as db:
+            invocation = db.get(ReviewerInvocationRecord, invocation_id)
+            if invocation is None:
+                raise LookupError(f"unknown reviewer invocation {invocation_id!r}")
+            rejection_id = deterministic_id("rej", invocation_id, attempt_number)
+            existing = db.get(RejectedOutputRecord, rejection_id)
+            if existing is not None:
+                return existing
+            record = RejectedOutputRecord(
+                rejection_id=rejection_id,
+                session_id=invocation.session_id,
+                invocation_id=invocation_id,
+                slot=invocation.reviewer_slot,
+                stage=invocation.stage,
+                round=invocation.round,
+                attempt_number=attempt_number,
+                reason=reason[:4000],
+                output=output,
+                retried=retried,
+                recorded_at=recorded_at,
+            )
+            db.add(record)
+            db.flush()
+            return record
+
+    def list_rejected_outputs(self, session_id: str) -> list[RejectedOutputRecord]:
+        with self._sessions() as db:
+            return list(
+                db.scalars(
+                    select(RejectedOutputRecord)
+                    .where(RejectedOutputRecord.session_id == session_id)
+                    .order_by(
+                        RejectedOutputRecord.recorded_at,
+                        RejectedOutputRecord.round,
+                        RejectedOutputRecord.stage,
+                        RejectedOutputRecord.slot,
+                        RejectedOutputRecord.attempt_number,
                     )
                 )
             )

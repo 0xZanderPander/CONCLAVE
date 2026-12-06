@@ -633,10 +633,14 @@ def test_a_provider_brief_becomes_typed_claims_and_a_stored_brief_passes_through
         )
 
 
-def _gateway_panel_handler(seen: list[dict]):
-    """A stand-in Vercel Gateway answering every research call in the provider shape."""
+def _gateway_panel_handler(seen: list[dict], scripted: dict | None = None):
+    """A stand-in Vercel Gateway answering every research call in the provider shape.
+    ``scripted`` maps (format name, model) to answers used first, in order: a dict is the
+    model's output, an int an HTTP error status."""
 
     import httpx
+
+    scripted = {key: list(value) for key, value in (scripted or {}).items()}
 
     def answer(output: dict) -> httpx.Response:
         return httpx.Response(200, headers={"x-request-id": "req_gw"}, json={
@@ -654,6 +658,12 @@ def _gateway_panel_handler(seen: list[dict]):
         seen.append(payload)
         name = payload["text"]["format"]["name"]
         context = json.loads(payload["input"])
+        queue = scripted.get((name, payload["model"]))
+        if queue:
+            planned = queue.pop(0)
+            if isinstance(planned, int):
+                return httpx.Response(planned, json={"error": {"message": "upstream"}})
+            return answer(planned)
         if name == "conclave_research_brief_v2":
             return answer(_provider_brief())
         if name == "conclave_research_cross_review_v2":
@@ -820,3 +830,130 @@ async def test_an_error_that_does_not_stop_the_review_is_not_reported_as_stopped
         assert session.json()["state"] not in {"reviewer_a_failed", "reviewer_b_failed"}
     finally:
         engine.dispose()
+
+
+
+# ------------------------------------------------------------- refused answers: kept, retried
+
+
+_GEMINI = ("conclave_research_brief_v2", "google/gemini-2.5-flash")
+
+
+def _run_through_gateway(scripted: dict):
+    import httpx
+
+    from conclave.reviewers.runtime import ProviderRegistryRuntime
+    from conclave.reviewers.vercel_gateway import VercelGatewayProvider
+
+    engine, repository = _repository_with_plan()
+    accepted = ReviewIntakeService(repository).accept(load_request_fixture())
+    seen: list[dict] = []
+    provider = VercelGatewayProvider(
+        api_key="gw-key",
+        client=httpx.Client(transport=httpx.MockTransport(_gateway_panel_handler(seen, scripted))),
+    )
+    runtime = ProviderRegistryRuntime({"vercel_gateway": provider}, max_attempts=2)
+    orchestrator = ReviewOrchestrator(repository, runtime)
+    return engine, repository, accepted.session_id, orchestrator, seen
+
+
+def _b_calls(seen: list[dict]) -> list[dict]:
+    return [call for call in seen if (call["text"]["format"]["name"], call["model"]) == _GEMINI]
+
+
+def _journal(repository, session_id: str, slot: str) -> list[tuple[int, str]]:
+    return [
+        (call.attempt_number, call.status)
+        for call in repository.list_provider_calls(session_id)
+        if call.slot == slot and call.stage == "independent"
+    ]
+
+
+def test_a_rule_break_is_kept_and_asked_once_more_with_the_reason() -> None:
+    # A can't-answer brief that lists no missing evidence: no schema can say that.
+    broken = {**_provider_brief(stance="cannot_answer"), "missing_evidence": []}
+    engine, repository, session_id, orchestrator, seen = _run_through_gateway(
+        {_GEMINI: [broken]}
+    )
+    try:
+        assert orchestrator.run(session_id, now=_NOW) == ReviewState.RESULT_RETURNED
+        first, second = _b_calls(seen)
+        assert "previous_answer_refused" not in json.loads(first["input"])
+        note = json.loads(second["input"])["previous_answer_refused"]
+        assert "missing evidence" in note["reason"]
+        assert "corrected answer" in note["instruction"]
+        assert _journal(repository, session_id, "B") == [(1, "succeeded"), (2, "succeeded")]
+        [kept] = repository.list_rejected_outputs(session_id)
+        assert (kept.slot, kept.stage, kept.attempt_number, kept.retried) == (
+            "B", "independent", 1, True
+        )
+        assert kept.output == broken                     # exactly what the model wrote
+        assert "missing evidence" in kept.reason
+    finally:
+        engine.dispose()
+
+
+def test_a_second_rule_break_stops_the_review_and_both_answers_are_kept() -> None:
+    broken = {**_provider_brief(stance="cannot_answer"), "missing_evidence": []}
+    engine, repository, session_id, orchestrator, seen = _run_through_gateway(
+        {_GEMINI: [broken, broken]}
+    )
+    try:
+        with pytest.raises(ContractValidationError, match="missing evidence"):
+            orchestrator.run(session_id, now=_NOW)
+        assert len(_b_calls(seen)) == 2                  # never a third
+        assert repository.get_session(session_id).current_state == "reviewer_b_failed"
+        assert [(r.attempt_number, r.retried) for r in repository.list_rejected_outputs(
+            session_id
+        )] == [(1, True), (2, False)]
+    finally:
+        engine.dispose()
+
+
+def test_an_answer_that_does_not_parse_is_kept_and_asked_once_more() -> None:
+    # The stand-in ignores the schema, as a provider might: an inference with no alternative.
+    unparsable = _provider_brief(alternatives=False)
+    engine, repository, session_id, orchestrator, seen = _run_through_gateway(
+        {_GEMINI: [unparsable]}
+    )
+    try:
+        assert orchestrator.run(session_id, now=_NOW) == ReviewState.RESULT_RETURNED
+        assert len(_b_calls(seen)) == 2
+        [kept] = repository.list_rejected_outputs(session_id)
+        assert kept.output == unparsable and kept.retried
+        assert "alternative_explanations" in kept.reason
+        assert _journal(repository, session_id, "B") == [(1, "invalid_output"), (2, "succeeded")]
+    finally:
+        engine.dispose()
+
+
+def test_no_corrected_try_past_the_call_s_attempts() -> None:
+    # The first attempt is lost to a Gateway error; the second breaks a rule; none is left.
+    broken = {**_provider_brief(stance="cannot_answer"), "missing_evidence": []}
+    engine, repository, session_id, orchestrator, seen = _run_through_gateway(
+        {_GEMINI: [502, broken]}
+    )
+    try:
+        with pytest.raises(ContractValidationError):
+            orchestrator.run(session_id, now=_NOW)
+        assert len(_b_calls(seen)) == 2
+        assert [r.attempt_number for r in repository.list_rejected_outputs(session_id)] == [2]
+        assert not repository.list_rejected_outputs(session_id)[0].retried
+    finally:
+        engine.dispose()
+
+
+def test_an_observation_that_cites_no_material_is_kept_as_an_uncertainty() -> None:
+    brief = _provider_brief()
+    brief["observations"].append(
+        {"statement": "The question asks about overnight demand.",
+         "evidence_references": ["sections.goal.question"]}
+    )
+    parsed = sphinx_pack().parse_output(ReviewStage.INDEPENDENT, "research-brief-v1", brief)
+    assert [(claim.claim_type, claim.statement[:24]) for claim in parsed.claims] == [
+        ("observation", "The project rents kitche"),
+        ("inference", "Overnight demand from tr"),
+        ("uncertainty", "The question asks about "),     # downgraded, never refused
+        ("uncertainty", "Local health codes on sh"),
+    ]
+    assert parsed.claims[2].alternative_explanations == ()
