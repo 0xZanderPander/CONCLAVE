@@ -5,6 +5,7 @@ from typing import Any
 import httpx
 
 from conclave.reviewers.provider_contracts import (
+    add_refusal_note,
     provider_contract_for,
     validate_provider_context,
 )
@@ -120,15 +121,7 @@ class OpenAIResponsesProvider:
             ],
             "comparison_history": list(call.comparison_history),
         }
-        if call.rejected_answer_reason is not None:
-            # Only on a second try; a first try's input is unchanged.
-            context["previous_answer_refused"] = {
-                "reason": call.rejected_answer_reason,
-                "instruction": (
-                    "Your previous answer to this request was refused for the reason above. "
-                    "Return one complete corrected answer in the same format."
-                ),
-            }
+        add_refusal_note(context, call)
         input_text = json.dumps(context, sort_keys=True, separators=(",", ":"))
         total_input_characters = len(instructions) + len(input_text)
         policy = call.provider_policy
@@ -222,19 +215,18 @@ class OpenAIResponsesProvider:
                 request_sent=True,
             )
         try:
-            output = json.loads(_output_text(document))
+            text = _output_text(document)
         except ReviewerProviderError as exc:  # a refusal or no output: the call was still made
             exc.provider_request_id = exc.provider_request_id or provider_request_id
             if exc.provider_response_id is None and isinstance(response_id, str):
                 exc.provider_response_id = response_id
             raise
-        except json.JSONDecodeError as exc:
-            raise PermanentReviewerProviderError(
-                "the provider output was not valid JSON",
-                provider_request_id=provider_request_id,
-                provider_response_id=response_id if isinstance(response_id, str) else None,
-                request_sent=True,
-            ) from exc
+        try:
+            output: Any = json.loads(text)
+        except json.JSONDecodeError:
+            # Not JSON: returned as written (with its usage), so the runtime refuses it as invalid
+            # output -- kept, and corrected once where the pack allows it -- like any other.
+            output = text
 
         usage_document = document.get("usage")
         usage_document = usage_document if isinstance(usage_document, dict) else {}

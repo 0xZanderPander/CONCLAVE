@@ -150,7 +150,7 @@ class ProviderUsage(BaseModel):
 class ProviderCallResult(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, arbitrary_types_allowed=True)
 
-    output: ReviewOutput | Mapping[str, Any]
+    output: ReviewOutput | Mapping[str, Any] | str  # str: an answer that was not JSON
     provider_request_id: str | None = None
     provider_response_id: str | None = None
     finish_status: str | None = None

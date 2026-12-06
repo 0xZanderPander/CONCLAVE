@@ -636,18 +636,19 @@ def test_a_provider_brief_becomes_typed_claims_and_a_stored_brief_passes_through
 def _gateway_panel_handler(seen: list[dict], scripted: dict | None = None):
     """A stand-in Vercel Gateway answering every research call in the provider shape.
     ``scripted`` maps (format name, model) to answers used first, in order: a dict is the
-    model's output, an int an HTTP error status."""
+    model's output, a str raw text the model wrote, an int an HTTP error status."""
 
     import httpx
 
     scripted = {key: list(value) for key, value in (scripted or {}).items()}
 
-    def answer(output: dict) -> httpx.Response:
+    def answer(output: dict | str) -> httpx.Response:
+        text = output if isinstance(output, str) else json.dumps(output)
         return httpx.Response(200, headers={"x-request-id": "req_gw"}, json={
             "id": f"gen_{len(seen):04d}",
             "status": "completed",
             "output": [{"type": "message",
-                        "content": [{"type": "output_text", "text": json.dumps(output)}]}],
+                        "content": [{"type": "output_text", "text": text}]}],
             "usage": {"input_tokens": 1000, "output_tokens": 500, "total_tokens": 1500,
                       "input_tokens_details": {"cached_tokens": 0},
                       "output_tokens_details": {"reasoning_tokens": 0}},
@@ -957,3 +958,19 @@ def test_an_observation_that_cites_no_material_is_kept_as_an_uncertainty() -> No
         ("uncertainty", "Local health codes on sh"),
     ]
     assert parsed.claims[2].alternative_explanations == ()
+
+
+def test_an_answer_that_is_not_json_is_kept_and_asked_once_more() -> None:
+    not_json = "Sure! Here is the brief you asked for: {category: partial"
+    engine, repository, session_id, orchestrator, seen = _run_through_gateway(
+        {_GEMINI: [not_json]}
+    )
+    try:
+        assert orchestrator.run(session_id, now=_NOW) == ReviewState.RESULT_RETURNED
+        first, second = _b_calls(seen)
+        assert "previous_answer_refused" in json.loads(second["input"])
+        [kept] = repository.list_rejected_outputs(session_id)
+        assert kept.output == not_json and kept.retried
+        assert _journal(repository, session_id, "B") == [(1, "invalid_output"), (2, "succeeded")]
+    finally:
+        engine.dispose()
