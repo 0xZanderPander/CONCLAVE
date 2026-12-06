@@ -9,7 +9,7 @@ A claim of type ``observation`` restates the supplied material; ``inference`` an
 ``uncertainty`` claims carry the models' own knowledge and must say how else it could be.
 """
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -111,15 +111,133 @@ class ResearchJudgment(BaseModel):
         return ()
 
 
-class ResearchBriefProviderOutput(ResearchBrief):
-    """Provider-authored brief before Conclave assigns claim IDs."""
+# ---------------------------------------------------------------- what a provider is asked for
+#
+# A provider writes its findings in three lists, one per kind, rather than one list with a type
+# field: each kind's own requirements are then part of the structured-output schema the provider
+# is held to (an inference cannot be written without an alternative explanation), instead of a
+# rule Conclave can only check after the call. Conclave turns the lists back into the brief's
+# typed claims, in this order, before anything else sees them.
 
-    claims: tuple[AssessmentClaim, ...] = Field(min_length=1)
+
+class ResearchObservation(BaseModel):
+    """What the supplied material says, citing it."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    statement: str = Field(min_length=1)
+    evidence_references: tuple[str, ...] = Field(min_length=1)
 
 
-class ResearchCrossReviewProviderOutput(ResearchCrossReviewResponse):
+class ResearchInference(BaseModel):
+    """What the model brings from its own knowledge, with how else it could be."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    statement: str = Field(min_length=1)
+    evidence_references: tuple[str, ...] = Field(min_length=1)
+    alternative_explanations: tuple[str, ...] = Field(min_length=1)
+
+
+class ResearchUncertainty(BaseModel):
+    """What the model does not know, or knows may be out of date."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    statement: str = Field(min_length=1)
+    evidence_references: tuple[str, ...] = Field(min_length=1)
+    alternative_explanations: tuple[str, ...] = ()
+
+
+class ResearchBriefProviderOutput(BaseModel):
+    """Provider-authored brief: findings by kind, before Conclave assigns claim IDs."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    category: AnswerStance
+    summary: str = Field(min_length=1)
+    observations: tuple[ResearchObservation, ...] = ()
+    inferences: tuple[ResearchInference, ...] = ()
+    uncertainties: tuple[ResearchUncertainty, ...] = ()
+    assumptions: tuple[str, ...] = ()
+    risks: tuple[str, ...] = ()
+    open_questions: tuple[str, ...] = ()
+    next_steps: tuple[str, ...] = ()
+    risk: Literal["low", "medium", "high"] = "medium"
+    confidence: float = Field(ge=0, le=1)
+    evidence_quality: Literal["strong", "adequate", "weak", "insufficient"]
+    missing_evidence: tuple[str, ...] = ()
+
+    def to_brief(self) -> ResearchBrief:
+        claims = (
+            *(
+                AssessmentClaim(
+                    claim_type="observation",
+                    statement=item.statement,
+                    evidence_references=item.evidence_references,
+                )
+                for item in self.observations
+            ),
+            *(
+                AssessmentClaim(
+                    claim_type="inference",
+                    statement=item.statement,
+                    evidence_references=item.evidence_references,
+                    alternative_explanations=item.alternative_explanations,
+                )
+                for item in self.inferences
+            ),
+            *(
+                AssessmentClaim(
+                    claim_type="uncertainty",
+                    statement=item.statement,
+                    evidence_references=item.evidence_references,
+                    alternative_explanations=item.alternative_explanations,
+                )
+                for item in self.uncertainties
+            ),
+        )
+        fields = self.model_dump(exclude={"observations", "inferences", "uncertainties"})
+        return ResearchBrief(**fields, claims=claims)
+
+
+class ResearchCrossReviewProviderOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    disposition: Literal["affirm", "revise"]
+    peer_claim_reviews: tuple[PeerClaimReview, ...] = Field(min_length=1)
     assessment: ResearchBriefProviderOutput
 
 
 class ResearchJudgmentProviderOutput(ResearchJudgment):
-    resolution_assessment: ResearchBriefProviderOutput | None = None
+    resolution_assessment: ResearchBriefProviderOutput | None = None  # type: ignore[assignment]
+
+
+_FINDING_LISTS = frozenset({"observations", "inferences", "uncertainties"})
+
+
+def _brief_payload(payload: Any) -> Any:
+    """A provider-shaped brief as the stored brief's payload; anything else unchanged."""
+
+    if isinstance(payload, dict) and _FINDING_LISTS & payload.keys():
+        brief = ResearchBriefProviderOutput.model_validate(payload).to_brief()
+        return brief.model_dump(mode="json")
+    return payload
+
+
+def internal_payload(kind: str, payload: Any) -> Any:
+    """Turn a provider's output into the pack's stored shape. Stored payloads (a brief with
+    ``claims``) and model instances pass through untouched."""
+
+    if not isinstance(payload, dict):
+        return payload
+    if kind == "assessment":
+        return _brief_payload(payload)
+    if kind == "cross_review" and "assessment" in payload:
+        return {**payload, "assessment": _brief_payload(payload["assessment"])}
+    if kind == "judgment" and isinstance(payload.get("resolution_assessment"), dict):
+        return {
+            **payload,
+            "resolution_assessment": _brief_payload(payload["resolution_assessment"]),
+        }
+    return payload

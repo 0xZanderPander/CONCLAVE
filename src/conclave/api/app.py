@@ -16,6 +16,7 @@ from conclave.auditing.verification import AuditVerificationError, AuditVerifier
 from conclave.config import Settings
 from conclave.contracts.validation import ContractValidationError
 from conclave.database import create_database_engine, create_session_factory
+from conclave.domain.enums import ReviewState
 from conclave.evaluation.service import ReviewerEvaluationService
 from conclave.feedback import FeedbackIntakeService
 from conclave.fixtures import load_all_plan_revisions
@@ -62,6 +63,17 @@ class RecoverCrossReviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     reason: str
+
+
+#: The states a run ends in when a reviewer's call or output fails.
+REVIEWER_FAILURE_STATES = frozenset(
+    {
+        ReviewState.REVIEWER_A_FAILED.value,
+        ReviewState.REVIEWER_B_FAILED.value,
+        ReviewState.CROSS_REVIEW_FAILED.value,
+        ReviewState.REVIEWER_C_FAILED.value,
+    }
+)
 
 
 def create_app(
@@ -126,6 +138,20 @@ def create_app(
     app.state.worker = worker
     app.state.auditor = auditor
     app.state.authenticator = authenticator
+
+    def stopped_review(session_id: str, exc: Exception) -> HTTPException | None:
+        """A run that ended because a reviewer's output broke the pack's contract (or any other
+        failure the orchestrator records as a reviewer failure) is a stopped review, reported as
+        409 with its state -- not a server error. None when the review did not stop that way: the
+        caller re-raises the original error."""
+        record = repository.get_session(session_id)
+        state = record.current_state if record is not None else None
+        if state not in REVIEWER_FAILURE_STATES:
+            return None
+        return HTTPException(
+            status_code=409,
+            detail=f"the review stopped in {state}: {str(exc)[:500]}",
+        )
 
     def authorize_session(principal: CallerPrincipal, session_id: str) -> None:
         if principal.caller_id is None:
@@ -209,10 +235,16 @@ def create_app(
         authorize_session(principal, session_id)
         try:
             state = orchestrator.run_fixture_path(session_id, request.path)
-        except LookupError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except RuntimeError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            # A stopped review is classified first, whatever the error's type.
+            stopped = stopped_review(session_id, exc)
+            if stopped is not None:
+                raise stopped from exc
+            if isinstance(exc, LookupError):
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            if isinstance(exc, RuntimeError):
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            raise
         return {"review_session_id": session_id, "state": state.value}
 
     @app.post("/reviews/{session_id}/run-auto")
@@ -223,10 +255,16 @@ def create_app(
         authorize_session(principal, session_id)
         try:
             state = orchestrator.run(session_id)
-        except LookupError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except RuntimeError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            # A stopped review is classified first, whatever the error's type.
+            stopped = stopped_review(session_id, exc)
+            if stopped is not None:
+                raise stopped from exc
+            if isinstance(exc, LookupError):
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            if isinstance(exc, RuntimeError):
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            raise
         return {"review_session_id": session_id, "state": state.value}
 
     @app.get("/reviews/{session_id}/provider-calls")
