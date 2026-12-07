@@ -125,6 +125,9 @@ class ReviewCall(BaseModel):
     task_pack_ref: str | None = None
     """Pack the session runs under. Set by the orchestrator; resolved from the
     snapshot (then the registry default) for hand-built legacy calls."""
+    rejected_answer_reason: str | None = None
+    """Set only on a second try after the provider's previous answer to this call was refused:
+    why it was refused, so the provider can correct it."""
 
 
 class ReviewerRuntime(Protocol):
@@ -147,7 +150,7 @@ class ProviderUsage(BaseModel):
 class ProviderCallResult(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, arbitrary_types_allowed=True)
 
-    output: ReviewOutput | Mapping[str, Any]
+    output: ReviewOutput | Mapping[str, Any] | str  # str: an answer that was not JSON
     provider_request_id: str | None = None
     provider_response_id: str | None = None
     finish_status: str | None = None
@@ -183,6 +186,8 @@ class ReviewerExecution(BaseModel):
 
     output: ReviewOutput
     attempts: tuple[ProviderAttempt, ...] = ()
+    raw_output: Any = None
+    """What the provider returned, before parsing (kept if Conclave then refuses the output)."""
 
 
 class ReviewerProvider(Protocol):
@@ -240,6 +245,24 @@ class ReviewerProviderExhaustedError(RuntimeError):
     def __init__(self, message: str, attempts: tuple[ProviderAttempt, ...]) -> None:
         super().__init__(message)
         self.attempts = attempts
+
+
+class ReviewerOutputRejectedError(ReviewerProviderExhaustedError):
+    """The provider answered, but its output failed the reviewer contract. Carries what it
+    returned and why it was refused, so the orchestrator can keep it and, where the pack allows,
+    ask once more within the call's attempts."""
+
+    def __init__(
+        self,
+        message: str,
+        attempts: tuple[ProviderAttempt, ...],
+        *,
+        output: Any,
+        reason: str,
+    ) -> None:
+        super().__init__(message, attempts)
+        self.output = output
+        self.reason = reason
 
 
 class ReviewerProviderError(RuntimeError):
@@ -429,7 +452,9 @@ class ProviderRegistryRuntime:
                     )
                 self._journal_finished(attempt_call, succeeded_attempt)
                 attempts.append(succeeded_attempt)
-                return ReviewerExecution(output=output, attempts=tuple(attempts))
+                return ReviewerExecution(
+                    output=output, attempts=tuple(attempts), raw_output=result.output
+                )
             except ReviewerProviderExhaustedError:
                 raise
             except ReviewerProviderError as exc:
@@ -497,6 +522,13 @@ class ProviderRegistryRuntime:
                     )
                 self._journal_finished(attempt_call, failed_attempt)
                 attempts.append(failed_attempt)
+                if result is not None:
+                    raise ReviewerOutputRejectedError(
+                        f"reviewer provider {call.provider!r} returned invalid output",
+                        tuple(attempts),
+                        output=result.output,
+                        reason=str(exc)[:1000],
+                    ) from exc
                 raise ReviewerProviderExhaustedError(
                     f"reviewer provider {call.provider!r} returned invalid output",
                     tuple(attempts),

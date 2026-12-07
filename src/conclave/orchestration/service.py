@@ -5,6 +5,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from conclave.contracts.errors import ContractValidationError
 from conclave.domain.enums import (
     ReviewerSlot,
     ReviewStage,
@@ -32,6 +33,7 @@ from conclave.reviewers.runtime import (
     PeerAssessment,
     PeerCrossReviewResponse,
     ReviewCall,
+    ReviewerOutputRejectedError,
     ReviewerProviderExhaustedError,
     ReviewerRuntime,
     ReviewOutput,
@@ -643,73 +645,16 @@ class ReviewOrchestrator:
         pack, task_pack = self._pack_for_session(session, snapshot_record)
         kind = pack.output_kind(stage, schema_version)
         try:
-            execution = self._runtime.review(call)
-            self._repository.record_provider_attempts(
-                invocation_id=invocation.invocation_id,
-                attempts=execution.attempts,
+            output = self._run_reviewer(
+                call=call,
+                pack=pack,
+                task_pack=task_pack,
+                kind=kind,
+                snapshot=snapshot,
+                schema_version=schema_version,
+                invocation=invocation,
+                now=now,
             )
-            output = execution.output
-            if kind == "judgment":
-                if not isinstance(output, pack.judgment_type):
-                    raise TypeError("reviewer C judging must return ReviewerCJudgment")
-                if (
-                    pack.assigns_claim_ids(schema_version)
-                    and output.resolution_assessment is not None
-                ):
-                    output = output.model_copy(
-                        update={
-                            "resolution_assessment": assign_assessment_claim_ids(
-                                output.resolution_assessment,
-                                invocation_id=invocation.invocation_id,
-                            )
-                        }
-                    )
-                output = pack.normalize_judgment(snapshot, output, config=task_pack)
-                pack.validate_judgment(
-                    snapshot,
-                    output,
-                    config=task_pack,
-                    schema_version=schema_version,
-                    available_claim_ids=self._available_judgment_claim_ids(call),
-                )
-            elif kind == "cross_review":
-                if not isinstance(output, pack.cross_review_type):
-                    raise TypeError(
-                        "cross-review-v1 returned a non-cross-review response"
-                    )
-                normalized_assessment = assign_assessment_claim_ids(
-                    output.assessment,
-                    invocation_id=invocation.invocation_id,
-                )
-                normalized_assessment = pack.normalize_assessment(
-                    snapshot,
-                    normalized_assessment,
-                    config=task_pack,
-                )
-                output = output.model_copy(
-                    update={"assessment": normalized_assessment}
-                )
-                pack.validate_cross_review(
-                    snapshot,
-                    output,
-                    peer_claim_ids=self._peer_claim_ids(call),
-                    config=task_pack,
-                )
-            else:
-                if not isinstance(output, pack.assessment_type):
-                    raise TypeError("assessment stage returned a reviewer-C judgment")
-                if pack.assigns_claim_ids(schema_version):
-                    output = assign_assessment_claim_ids(
-                        output,
-                        invocation_id=invocation.invocation_id,
-                    )
-                output = pack.normalize_assessment(snapshot, output, config=task_pack)
-                pack.validate_assessment(
-                    snapshot,
-                    output,
-                    config=task_pack,
-                    schema_version=schema_version,
-                )
         except Exception as exc:
             if isinstance(exc, ReviewerProviderExhaustedError):
                 self._repository.record_provider_attempts(
@@ -737,6 +682,166 @@ class ReviewOrchestrator:
             assessment_payload=output.model_dump(mode="json"),
             completed_at=now,
         )
+        return output
+
+    def _run_reviewer(
+        self,
+        *,
+        call: ReviewCall,
+        pack: ReviewPack,
+        task_pack: PackConfig,
+        kind: str,
+        snapshot: dict[str, Any],
+        schema_version: str,
+        invocation: Any,
+        now: datetime,
+    ) -> Any:
+        """Call the reviewer and accept its output. An output Conclave refuses -- it did not parse
+        into the pack's shape, or broke one of the pack's rules -- is kept with why. When the
+        pack allows it (``retries_rejected_output``) and the call has an attempt left inside its
+        window (its ``max_attempts`` from this run's first attempt, and its lifetime limit),
+        the provider is asked once more, told why; otherwise the refusal stands."""
+        policy = call.provider_policy
+        last_allowed = call.attempt_number + policy.max_attempts - 1
+        if policy.max_lifetime_attempts is not None:
+            last_allowed = min(last_allowed, policy.max_lifetime_attempts)
+        retries = 1 if pack.retries_rejected_output else 0
+        attempt_call = call
+        while True:
+            rejection: Exception
+            try:
+                execution = self._runtime.review(attempt_call)
+            except ReviewerOutputRejectedError as exc:
+                self._repository.record_provider_attempts(
+                    invocation_id=invocation.invocation_id,
+                    attempts=exc.attempts,
+                )
+                rejection, raw, reason, attempts = exc, exc.output, exc.reason, exc.attempts
+            else:
+                self._repository.record_provider_attempts(
+                    invocation_id=invocation.invocation_id,
+                    attempts=execution.attempts,
+                )
+                try:
+                    return self._accept_output(
+                        pack=pack,
+                        task_pack=task_pack,
+                        kind=kind,
+                        snapshot=snapshot,
+                        schema_version=schema_version,
+                        invocation=invocation,
+                        call=call,
+                        output=execution.output,
+                    )
+                except ContractValidationError as exc:
+                    raw = (
+                        execution.raw_output
+                        if execution.raw_output is not None
+                        else execution.output
+                    )
+                    rejection, reason = exc, str(exc)
+                    attempts = execution.attempts
+            used = max(
+                (attempt.attempt_number for attempt in attempts),
+                default=attempt_call.attempt_number,
+            )
+            retry = retries > 0 and used < last_allowed
+            self._repository.record_rejected_output(
+                invocation_id=invocation.invocation_id,
+                attempt_number=used,
+                reason=reason,
+                output=raw,
+                retried=retry,
+                recorded_at=now,
+            )
+            if not retry:
+                raise rejection
+            retries -= 1
+            attempt_call = call.model_copy(
+                update={
+                    "attempt_number": used + 1,
+                    "provider_policy": policy.model_copy(
+                        update={"max_attempts": last_allowed - used}
+                    ),
+                    "rejected_answer_reason": reason[:1000],
+                }
+            )
+
+    def _accept_output(
+        self,
+        *,
+        pack: ReviewPack,
+        task_pack: PackConfig,
+        kind: str,
+        snapshot: dict[str, Any],
+        schema_version: str,
+        invocation: Any,
+        call: ReviewCall,
+        output: Any,
+    ) -> Any:
+        """Check one reviewer output against the pack: claim IDs assigned, normalized, then
+        validated. Raises ContractValidationError when it breaks one of the pack's rules."""
+        if kind == "judgment":
+            if not isinstance(output, pack.judgment_type):
+                raise TypeError("reviewer C judging must return ReviewerCJudgment")
+            if (
+                pack.assigns_claim_ids(schema_version)
+                and output.resolution_assessment is not None
+            ):
+                output = output.model_copy(
+                    update={
+                        "resolution_assessment": assign_assessment_claim_ids(
+                            output.resolution_assessment,
+                            invocation_id=invocation.invocation_id,
+                        )
+                    }
+                )
+            output = pack.normalize_judgment(snapshot, output, config=task_pack)
+            pack.validate_judgment(
+                snapshot,
+                output,
+                config=task_pack,
+                schema_version=schema_version,
+                available_claim_ids=self._available_judgment_claim_ids(call),
+            )
+        elif kind == "cross_review":
+            if not isinstance(output, pack.cross_review_type):
+                raise TypeError(
+                    "cross-review-v1 returned a non-cross-review response"
+                )
+            normalized_assessment = assign_assessment_claim_ids(
+                output.assessment,
+                invocation_id=invocation.invocation_id,
+            )
+            normalized_assessment = pack.normalize_assessment(
+                snapshot,
+                normalized_assessment,
+                config=task_pack,
+            )
+            output = output.model_copy(
+                update={"assessment": normalized_assessment}
+            )
+            pack.validate_cross_review(
+                snapshot,
+                output,
+                peer_claim_ids=self._peer_claim_ids(call),
+                config=task_pack,
+            )
+        else:
+            if not isinstance(output, pack.assessment_type):
+                raise TypeError("assessment stage returned a reviewer-C judgment")
+            if pack.assigns_claim_ids(schema_version):
+                output = assign_assessment_claim_ids(
+                    output,
+                    invocation_id=invocation.invocation_id,
+                )
+            output = pack.normalize_assessment(snapshot, output, config=task_pack)
+            pack.validate_assessment(
+                snapshot,
+                output,
+                config=task_pack,
+                schema_version=schema_version,
+            )
         return output
 
     def _invoke_assessment(self, **kwargs: Any) -> Assessment:

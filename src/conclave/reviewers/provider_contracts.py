@@ -5,7 +5,7 @@ what an independent, cross-review or judging call may carry — is the engine's
 isolation invariant and applies to every pack.
 """
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from conclave.domain.enums import ReviewerSlot, ReviewStage
 from conclave.packs.base import ProviderContract
@@ -75,3 +75,17 @@ def validate_provider_context(call: ReviewCall) -> None:
             raise ValueError("reviewer-C judgment requires A and B cross responses")
         if len(call.comparison_history) != 2:
             raise ValueError("reviewer-C judgment requires both comparison rounds")
+
+
+def add_refusal_note(context: dict[str, Any], call: ReviewCall) -> None:
+    """Every adapter's second try after a refused answer: why it was refused and what to do.
+    Nothing is added on a first try, so a first try's input is unchanged."""
+    if call.rejected_answer_reason is None:
+        return
+    context["previous_answer_refused"] = {
+        "reason": call.rejected_answer_reason,
+        "instruction": (
+            "Your previous answer to this request was refused for the reason above. "
+            "Return one complete corrected answer in the same format."
+        ),
+    }

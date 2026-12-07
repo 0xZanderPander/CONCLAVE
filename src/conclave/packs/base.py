@@ -92,6 +92,10 @@ class ReviewPack(ABC):
 
     # ------------------------------------------------------------------ identity
     pack_id: str
+    #: When a reviewer's output is refused (it does not parse into the pack's shape, or breaks
+    #: one of the pack's rules), ask the provider once more, told why -- inside the call's
+    #: existing attempts, never past them. Off unless a pack opts in.
+    retries_rejected_output: bool = False
     task_pack_ref: str
 
     @property

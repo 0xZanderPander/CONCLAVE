@@ -149,6 +149,13 @@ class ResearchUncertainty(BaseModel):
     alternative_explanations: tuple[str, ...] = ()
 
 
+def _cites_material(item: "ResearchObservation") -> bool:
+    return any(
+        reference == "sections.evidence" or reference.startswith("sections.evidence.")
+        for reference in item.evidence_references
+    )
+
+
 class ResearchBriefProviderOutput(BaseModel):
     """Provider-authored brief: findings by kind, before Conclave assigns claim IDs."""
 
@@ -169,6 +176,11 @@ class ResearchBriefProviderOutput(BaseModel):
     missing_evidence: tuple[str, ...] = ()
 
     def to_brief(self) -> ResearchBrief:
+        # An "observation" that cites none of the supplied material is not one: it is kept as an
+        # uncertainty -- model knowledge, unverified -- instead of refusing the whole brief. A
+        # finding's label only ever becomes more cautious here, never less.
+        observations = [item for item in self.observations if _cites_material(item)]
+        downgraded = [item for item in self.observations if not _cites_material(item)]
         claims = (
             *(
                 AssessmentClaim(
@@ -176,7 +188,7 @@ class ResearchBriefProviderOutput(BaseModel):
                     statement=item.statement,
                     evidence_references=item.evidence_references,
                 )
-                for item in self.observations
+                for item in observations
             ),
             *(
                 AssessmentClaim(
@@ -192,9 +204,9 @@ class ResearchBriefProviderOutput(BaseModel):
                     claim_type="uncertainty",
                     statement=item.statement,
                     evidence_references=item.evidence_references,
-                    alternative_explanations=item.alternative_explanations,
+                    alternative_explanations=getattr(item, "alternative_explanations", ()),
                 )
-                for item in self.uncertainties
+                for item in (*downgraded, *self.uncertainties)
             ),
         )
         fields = self.model_dump(exclude={"observations", "inferences", "uncertainties"})

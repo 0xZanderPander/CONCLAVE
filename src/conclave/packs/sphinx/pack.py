@@ -56,6 +56,9 @@ def load_request_fixture(name: str = "01-market-question.json") -> dict[str, Any
 class SphinxPack(ReviewPack):
     pack_id = "sphinx"
     task_pack_ref = TASK_PACK_REF
+    # Cheaper models slip on the brief's finer rules now and then; one corrected try per call,
+    # within the plan's attempts, rather than losing the whole brief (F5b live run, Al 2026-12-06).
+    retries_rejected_output = True
 
     def __init__(self, config: ResearchPackConfig | None = None) -> None:
         self._config = config or default_config()
